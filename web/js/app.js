@@ -168,13 +168,13 @@ setFill(ui.amount);
 // ---------------------------------------------------------------- head tracking
 const TRACK_TEXT = {
   off: '머리 추적', loading: '준비 중…', calibrating: '정면을 바라보세요',
-  tracking: '머리 추적 중', denied: '카메라를 쓸 수 없음',
+  tracking: '머리 추적 중', holding: '방향 유지 중', denied: '카메라를 쓸 수 없음',
 };
 const tracker = new HeadTracker(
   (yaw) => { engine.setYaw(yaw); field.yaw = yaw; },
   (st) => {
     ui.trackLabel.textContent = TRACK_TEXT[st] || TRACK_TEXT.off;
-    const on = st === 'tracking' || st === 'calibrating' || st === 'loading';
+    const on = st !== 'off' && st !== 'denied';
     ui.track.classList.toggle('on', on);
     ui.track.setAttribute('aria-pressed', String(on));
   },

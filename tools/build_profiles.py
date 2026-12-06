@@ -326,8 +326,8 @@ def diffuse_tail(p, n, fs, f, rng, t_start, t_mix):
     return spec
 
 
-YAWS = list(range(-60, 61, 10))   # head orientations rendered ahead of time
-NEAR_S = 0.30                     # length of the orientation-dependent part
+YAWS = list(range(-90, 91, 5))    # head orientations rendered ahead of time (5 deg grid)
+NEAR_S = 0.08                     # length of the orientation-dependent part (energy beyond 60 ms < -70 dB)
 
 
 def head(vec, yaw):

@@ -1,9 +1,37 @@
 // Webcam head tracking (optional). Only the head's yaw is read, on-device,
 // with MediaPipe Face Landmarker; no frame leaves the browser.
 // The yaw drives a cross-fade between pre-rendered head orientations, so the
-// virtual stage stays in front of the listener's room, as with head-tracked
-// spatial audio.
+// virtual stage stays fixed in the room while the head turns.
+//
+// Behaviour:
+//  - the direction is HELD while the head is held: if the face is briefly
+//    lost (e.g. a strongly turned head), the last direction is kept; nothing
+//    drifts back to the front on its own. `recenter()` (key C) re-zeroes.
+//  - every camera frame is processed; a One Euro filter removes jitter when
+//    the head is still while keeping lag low when it moves.
 const VENDOR = new URL('../vendor/mediapipe/', import.meta.url);
+
+// One Euro filter (Casiez et al., CHI 2012): adaptive low-pass for noisy input.
+class OneEuro {
+  constructor(minCutoff = 0.9, beta = 0.02, dCutoff = 1.2) {
+    Object.assign(this, { minCutoff, beta, dCutoff, x: null, dx: 0, t: null });
+  }
+  static alpha(cutoff, dt) {
+    const tau = 1 / (2 * Math.PI * cutoff);
+    return 1 / (1 + tau / dt);
+  }
+  reset(v) { this.x = v; this.dx = 0; this.t = null; }
+  filter(v, tMs) {
+    if (this.x === null || this.t === null) { this.x = v; this.t = tMs; return v; }
+    const dt = Math.max((tMs - this.t) / 1000, 1e-3);
+    this.t = tMs;
+    const dv = (v - this.x) / dt;
+    this.dx += OneEuro.alpha(this.dCutoff, dt) * (dv - this.dx);
+    const cutoff = this.minCutoff + this.beta * Math.abs(this.dx);
+    this.x += OneEuro.alpha(cutoff, dt) * (v - this.x);
+    return this.x;
+  }
+}
 
 export class HeadTracker {
   constructor(onYaw, onState) {
@@ -12,18 +40,27 @@ export class HeadTracker {
     this.running = false;
     this.offset = null;
     this.yaw = 0;
+    this.filter = new OneEuro();
+    this.state = 'off';
+  }
+
+  #set(state) {
+    if (state !== this.state) { this.state = state; this.onState(state); }
   }
 
   async start() {
     if (this.running) return;
-    this.onState('loading');
+    this.#set('loading');
     try {
       this.stream = await navigator.mediaDevices.getUserMedia({
-        video: { width: { ideal: 320 }, height: { ideal: 240 }, facingMode: 'user', frameRate: { ideal: 30 } },
+        video: {
+          width: { ideal: 640 }, height: { ideal: 480 },
+          frameRate: { ideal: 60, min: 15 }, facingMode: 'user',
+        },
         audio: false,
       });
     } catch (err) {
-      this.onState('denied');
+      this.#set('denied');
       throw err;
     }
     this.video = Object.assign(document.createElement('video'), { muted: true, playsInline: true });
@@ -37,6 +74,10 @@ export class HeadTracker {
         baseOptions: { modelAssetPath: new URL('face_landmarker.task', VENDOR).href, delegate },
         runningMode: 'VIDEO',
         numFaces: 1,
+        // lower thresholds keep a strongly turned (half-profile) face tracked
+        minFaceDetectionConfidence: 0.3,
+        minFacePresenceConfidence: 0.3,
+        minTrackingConfidence: 0.3,
         outputFacialTransformationMatrixes: true,
       });
       try {
@@ -46,11 +87,8 @@ export class HeadTracker {
       }
     }
     this.running = true;
-    this.offset = null;
-    this.calib = [];
-    this.lastSeen = performance.now();
-    this.onState('calibrating');
-    this.#loop();
+    this.recenter();
+    this.#schedule();
   }
 
   stop() {
@@ -58,18 +96,27 @@ export class HeadTracker {
     if (this.stream) this.stream.getTracks().forEach((t) => t.stop());
     this.stream = null;
     this.yaw = 0;
+    this.filter.reset(0);
     this.onYaw(0);
-    this.onState('off');
+    this.#set('off');
   }
 
   /** Treat the current head direction as "facing the stage". */
   recenter() {
     this.offset = null;
     this.calib = [];
-    this.onState('calibrating');
+    this.#set('calibrating');
   }
 
-  #loop() {
+  // one detection per new camera frame
+  #schedule() {
+    if (!this.running) return;
+    const v = this.video;
+    if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(() => this.#frame());
+    else requestAnimationFrame(() => this.#frame());
+  }
+
+  #frame() {
     if (!this.running) return;
     const v = this.video;
     if (v.readyState >= 2 && v.currentTime !== this.lastTime) {
@@ -77,34 +124,40 @@ export class HeadTracker {
       const now = performance.now();
       const res = this.landmarker.detectForVideo(v, now);
       const m = res.facialTransformationMatrixes && res.facialTransformationMatrixes[0];
-      if (m) {
-        // column-major 4x4; rotation about the vertical axis. With the
-        // un-mirrored camera image, turning the head to the listener's left
-        // gives a positive value (canonical face x axis = image right).
-        const d = m.data;
-        const raw = (Math.atan2(d[8], d[10]) * 180) / Math.PI;
-        this.lastSeen = now;
-        if (this.offset === null) {
-          this.calib.push(raw);
-          if (this.calib.length >= 15) {
-            this.offset = this.calib.reduce((a, b) => a + b, 0) / this.calib.length;
-            this.onState('tracking');
-          }
-        } else {
-          this.#update(raw - this.offset);
-        }
-      } else if (now - this.lastSeen > 1000) {
-        this.#update(0, 0.05); // face lost: drift gently back to the front
-      }
+      this.ingest(m ? m.data : null, now);
     }
-    requestAnimationFrame(() => this.#loop());
+    this.#schedule();
   }
 
-  #update(target, rate) {
-    // adaptive smoothing: steady when still, responsive when turning
-    const delta = target - this.yaw;
-    const a = rate ?? Math.min(0.6, 0.12 + Math.abs(delta) / 40);
-    this.yaw += delta * a;
-    if (Math.abs(delta) > 0.3 || rate) this.onYaw(this.yaw);
+  /** One camera frame: a 4x4 column-major face pose matrix, or null if no face. */
+  ingest(d, now) {
+    if (d) this.#measure(d, now);
+    else if (this.offset !== null) this.#set('holding');      // keep the last direction
+  }
+
+  #measure(d, now) {
+    // Column-major 4x4. Head yaw from the rotation part, robust to pitch/roll:
+    // the face's forward axis (third column) projected on the horizontal plane.
+    // With the un-mirrored camera image, turning to the listener's left is +.
+    const raw = (Math.atan2(d[8], d[10]) * 180) / Math.PI;
+    if (this.offset === null) {
+      this.calib.push(raw);
+      if (this.calib.length >= 20) {
+        const s = [...this.calib].sort((a, b) => a - b);
+        this.offset = s[Math.floor(s.length / 2)];            // median: robust start
+        this.filter.reset(this.yaw);
+        this.#set('tracking');
+      }
+      return;
+    }
+    let y = raw - this.offset;
+    if (y > 180) y -= 360;
+    if (y < -180) y += 360;
+    y = this.filter.filter(y, now);
+    this.#set('tracking');
+    if (Math.abs(y - this.yaw) >= 0.05) {
+      this.yaw = y;
+      this.onYaw(y);
+    }
   }
 }

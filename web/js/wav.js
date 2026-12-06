@@ -28,9 +28,11 @@ export function parseWavF32(arrayBuffer) {
   const nch = fmt.channels;
   const frames = Math.floor(dataLen / (4 * nch));
   const channels = Array.from({ length: nch }, () => new Float32Array(frames));
-  let o = dataOff;
-  for (let i = 0; i < frames; i++) {
-    for (let c = 0; c < nch; c++, o += 4) channels[c][i] = v.getFloat32(o, true);
+  // copy to an aligned buffer once, then de-interleave (fast for many channels)
+  const all = new Float32Array(arrayBuffer.slice(dataOff, dataOff + frames * nch * 4));
+  for (let c = 0; c < nch; c++) {
+    const ch = channels[c];
+    for (let i = 0, o = c; i < frames; i++, o += nch) ch[i] = all[o];
   }
   return { sampleRate: fmt.sampleRate, channels };
 }

@@ -1,0 +1,189 @@
+"""
+Click / dropout test for head tracking, in headless Chrome.
+
+Scenarios: still, slow movement, a fast head shake (~380 deg/s), the same
+with a busy main thread, and a fast turn followed by a held head (the engine
+must settle on the held direction without further updates).
+
+A band-limited test signal (all content < 4 kHz) is played through the real
+engine while the head yaw is swept continuously (+-45 deg, 60 updates/s, as a
+webcam tracker would). Every stage of the spatial renderer is linear, so it
+cannot create energy above 12 kHz from this input: any burst of energy up
+there is a click, a discontinuity or a dropout.
+
+    python tools/glitch_test.py
+"""
+
+import http.server
+import io
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+
+import numpy as np
+from scipy.io import wavfile
+from scipy.signal import butter, sosfiltfilt, sosfilt
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+WEB = os.path.join(ROOT, "web")
+FS = 48000
+DUR = 10.0
+CHROME = [
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    "/usr/bin/google-chrome", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+]
+
+HARNESS = """<!DOCTYPE html><html><body><script type="module">
+import { SpatialEngine } from '/js/engine.js';
+const post = (path, body) => fetch(path, { method: 'POST', body });
+async function run(mode) {
+  const audio = new Audio('/_g/song.wav');
+  const eng = new SpatialEngine(audio);
+  await eng.init();
+  const ctx = eng.ctx;
+  // recorder on the audio thread (a ScriptProcessor would run on the busy main
+  // thread and drop blocks itself, which is not an engine glitch)
+  const src = `registerProcessor('rec', class extends AudioWorkletProcessor {
+    process(ins) { const i = ins[0]; if (i.length === 2) this.port.postMessage([i[0].slice(), i[1].slice()]); return true; } });`;
+  await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
+  const rec = new AudioWorkletNode(ctx, 'rec', { numberOfInputs: 1, numberOfOutputs: 0, channelCount: 2, channelCountMode: 'explicit' });
+  const chunks = [[], []];
+  let on = false;
+  rec.port.onmessage = (e) => { if (!on) return; chunks[0].push(e.data[0]); chunks[1].push(e.data[1]); };
+  eng.out.connect(rec);
+  await eng.resume();
+  on = true;
+  await audio.play();
+  const t0 = performance.now();
+  let held = false;
+  const timer = mode === 'still' ? null : setInterval(() => {
+    const t = (performance.now() - t0) / 1000;
+    if (mode === 'hold') { if (t < 3) eng.setYaw(60 * Math.sin(2 * Math.PI * t)); else if (!held) { held = true; eng.setYaw(37); } }
+    else if (mode === 'move') eng.setYaw(45 * Math.sin(2 * Math.PI * t / 2.5) + 3 * Math.sin(2 * Math.PI * t * 1.7));
+    else eng.setYaw(60 * Math.sin(2 * Math.PI * t * 1.0));             // fast head shake, ~380 deg/s peak
+    if (mode === 'fast+load') { const b = performance.now(); while (performance.now() - b < 10) {} }  // busy main thread
+  }, 1000 / 60);
+  await new Promise((r) => audio.addEventListener('ended', r, { once: true }));
+  clearInterval(timer);
+  // after a fast turn and a still head, the engine must settle on the held direction by itself
+  const w = new Map(eng.slots.map((s) => [eng.yaws[s.set], s.target]));
+  const settle = mode === 'hold' ? `&w35=${(w.get(35) || 0).toFixed(3)}&w40=${(w.get(40) || 0).toFixed(3)}` : '';
+  await new Promise((r) => setTimeout(r, 300));   // let queued blocks arrive
+  on = false;
+  const n = chunks[0].reduce((s, a) => s + a.length, 0);
+  const out = new Float32Array(2 * n);
+  let o = 0; for (const a of chunks[0]) { out.set(a, o); o += a.length; }
+  for (const a of chunks[1]) { out.set(a, o); o += a.length; }
+  await post(`/_g/result?mode=${mode}&fs=${ctx.sampleRate}&n=${n}${settle}`, out.buffer);
+  await ctx.close();
+}
+try { for (const m of ['still', 'move', 'fast', 'fast+load', 'hold']) await run(m); await post('/_g/done', 'ok'); }
+catch (e) { await post('/_g/done', 'ERR ' + e); }
+</script></body></html>"""
+
+
+def make_signal():
+    rng = np.random.default_rng(5)
+    n = int(FS * DUR)
+    t = np.arange(n) / FS
+    x = np.zeros((2, n))
+    for k, f0 in enumerate([110, 220, 330, 440, 660, 880, 1320]):
+        x[k % 2] += np.sin(2 * np.pi * f0 * t + k) * 0.08
+        x[(k + 1) % 2] += np.sin(2 * np.pi * f0 * t + 2 * k) * 0.04
+    x += rng.standard_normal((2, n)) * 0.05
+    x = sosfiltfilt(butter(8, 3500, fs=FS, output="sos"), x, axis=1)   # nothing above ~4 kHz
+    fade = np.minimum(1, np.minimum(t, t[-1] - t) / 0.05)               # no edge clicks
+    return (x * fade / np.max(np.abs(x)) * 0.8).astype(np.float32)
+
+
+def main():
+    sig = make_signal()
+    buf = io.BytesIO()
+    wavfile.write(buf, FS, sig.T)
+    song = buf.getvalue()
+    results, done = {}, threading.Event()
+
+    class H(http.server.SimpleHTTPRequestHandler):
+        extensions_map = {**http.server.SimpleHTTPRequestHandler.extensions_map,
+                          ".js": "text/javascript", ".json": "application/json", ".wav": "audio/wav"}
+
+        def __init__(self, *a, **k):
+            super().__init__(*a, directory=WEB, **k)
+
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            if self.path.startswith("/_g/song.wav"):
+                return self._send(song, "audio/wav")
+            if self.path.startswith("/_g.html"):
+                return self._send(HARNESS.encode(), "text/html")
+            return super().do_GET()
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            if self.path.startswith("/_g/result"):
+                from urllib.parse import unquote
+                q = dict(p.split("=") for p in unquote(self.path.split("?")[1]).split("&"))
+                if "w35" in q:
+                    results["settle"] = (float(q["w35"]), float(q["w40"]))
+                results[q["mode"]] = np.frombuffer(body, "<f4").reshape(2, int(q["n"])).astype(float)
+            elif self.path.startswith("/_g/done"):
+                results["status"] = body.decode()
+                done.set()
+            self._send(b"ok", "text/plain")
+
+        def _send(self, data, ctype):
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    exe = next((c for c in CHROME if os.path.exists(c)), None)
+    prof = tempfile.mkdtemp(prefix="spatial-glitch-")
+    proc = subprocess.Popen([exe, "--headless=new", "--disable-gpu", "--autoplay-policy=no-user-gesture-required",
+                             f"--user-data-dir={prof}", f"http://127.0.0.1:{srv.server_address[1]}/_g.html"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    ok_run = done.wait(timeout=240)
+    proc.kill()
+    proc.wait()
+    srv.shutdown()
+    shutil.rmtree(prof, ignore_errors=True)
+    if not ok_run or results.get("status") != "ok":
+        print("browser run failed:", results.get("status", "timeout"))
+        return 1
+
+    hp = butter(8, 12000, btype="high", fs=FS, output="sos")
+    ok = True
+    for mode in ("still", "move", "fast", "fast+load", "hold"):
+        y = results[mode]
+        keep = np.max(np.abs(y), axis=0) > 1e-4
+        y = y[:, np.argmax(keep):len(keep) - np.argmax(keep[::-1])]     # trim leading/trailing silence
+        h = sosfilt(hp, y, axis=1)
+        q = 128
+        nq = h.shape[1] // q
+        e_hf = np.sum(h[:, :nq * q].reshape(2, nq, q) ** 2, axis=(0, 2))
+        e_all = np.sum(y[:, :nq * q].reshape(2, nq, q) ** 2, axis=(0, 2)) + 1e-20
+        ratio_db = 10 * np.log10(e_hf / np.mean(e_all) + 1e-30)
+        clicks = int(np.sum(ratio_db > -60))
+        print(f"{mode:9s}: {nq} render quanta, worst HF burst {ratio_db.max():6.1f} dB re signal,"
+              f" quanta with clicks (> -60 dB): {clicks}")
+        ok &= clicks == 0
+    w35, w40 = results["settle"]
+    settled = abs(w35 - 0.6) < 1e-3 and abs(w40 - 0.4) < 1e-3
+    print(f"\nhold: after a fast turn, head held at +37 deg -> weights 35 deg {w35:.3f},"
+          f" 40 deg {w40:.3f} (expected 0.600 / 0.400): {'settled' if settled else 'NOT settled'}")
+    ok &= settled
+    print("\nGLITCH TEST:", "PASS" if ok else "FAIL")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -3,22 +3,28 @@
 // The song is never analysed. A pre-built, true-stereo binaural room response
 // (see tools/build_profiles.py) is laid over it by convolution:
 //
-//   <audio> ─► input (forced stereo) ─┬─► split ─┬─► near[yaw]  direct ─► w(yaw) ─► direct ─┐
-//                                    │          ├─► near[yaw]  early  ─► w(yaw) ─► space ──┤
-//                                    │          └─► tail (shared)    ──────────► space ──┴► comp ─► wet ─┐
-//                                    └────────────────────────────────────────────────────► dry ───────┴► out
+//   <audio> ─► input (forced stereo) ─┬─► split ─┬─► slot[0..7] direct ─► w ─► direct ─┐
+//                                    │          ├─► slot[0..7] early  ─► w ─► space ──┤
+//                                    │          └─► tail (shared) ──────────► space ──┴► comp ─► wet ─┐
+//                                    └───────────────────────────────────────────────────────► dry ───┴► out
 //
-// `near` holds the direction-dependent part (direct sound, early reflections,
-// envelopment) pre-rendered for head orientations -60..+60 deg. Head tracking
-// only cross-fades between the two nearest orientations; the tail is diffuse
-// and shared. No compressor, limiter or level-dependent gain anywhere: every
+// The direction-dependent part (direct sound, early reflections, envelopment;
+// 80 ms) is pre-rendered for head orientations -90..+90 deg on a 5 deg grid.
+// A fixed pool of 8 always-connected convolver slots holds the orientations
+// around the current one; head tracking only changes slot gains (a cross-fade
+// between the two nearest orientations) and, ahead of time, swaps the
+// response of a slot that is silent. The audio graph is never re-wired while
+// playing, so head movement cannot cause dropouts. The tail is diffuse and
+// shared. No compressor, limiter or level-dependent gain anywhere: every
 // gain is static, so the dynamics of the original are untouched. `comp` is a
 // fixed loudness match from the manifest, so A/B comparison is fair.
 import { parseWavF32 } from './wav.js';
 
 const SUPPORTED = [44100, 48000];
 const FADE = 0.025;      // s, click-free switching
-const YAW_TC = 0.03;     // s, smoothing of head-orientation cross-fades
+const YAW_TC = 0.015;    // s, smoothing of head-orientation cross-fades
+const SLOTS = 8;         // always-connected orientation slots (no re-wiring while playing)
+const SWAP_AFTER = 0.1;  // s a slot must be silent before its response is swapped
 
 export class SpatialEngine {
   constructor(audioEl) {
@@ -75,22 +81,33 @@ export class SpatialEngine {
     this.input.connect(split);
     this.input.connect(this.dry);
 
-    // orientation-dependent part, one set per pre-rendered head yaw
+    // orientation-dependent part: responses for every pre-rendered yaw...
     this.yaws = this.manifest.yaws;
-    const w0 = this.#weights(this.yaw);
-    this.sets = this.yaws.map((yaw, k) => {
+    const stereo = (l, r) => {
+      const b = new AudioBuffer({ numberOfChannels: 2, length: l.length, sampleRate: fs });
+      b.copyToChannel(l, 0);
+      b.copyToChannel(r, 1);
+      return b;
+    };
+    this.bufs = this.yaws.map((_, k) => {
       const ch = near.channels.slice(k * 8, k * 8 + 8);
-      const gain = new GainNode(ctx, { gain: w0[k] });
-      const gainE = new GainNode(ctx, { gain: w0[k] });
-      const nodes = [conv(ch[0], ch[1]), conv(ch[2], ch[3]), conv(ch[4], ch[5]), conv(ch[6], ch[7])];
+      return [stereo(ch[0], ch[1]), stereo(ch[2], ch[3]), stereo(ch[4], ch[5]), stereo(ch[6], ch[7])];
+    });
+    // ...and a fixed pool of always-connected slots that play some of them
+    this.slots = Array.from({ length: SLOTS }, () => {
+      const gain = new GainNode(ctx, { gain: 0 });
+      const gainE = new GainNode(ctx, { gain: 0 });
+      const nodes = [0, 1, 2, 3].map(() => new ConvolverNode(ctx, { disableNormalization: true }));
+      split.connect(nodes[0], 0); split.connect(nodes[2], 0);
+      split.connect(nodes[1], 1); split.connect(nodes[3], 1);
       nodes[0].connect(gain); nodes[1].connect(gain);
       nodes[2].connect(gainE); nodes[3].connect(gainE);
       gain.connect(this.direct);
       gainE.connect(this.space);
-      return { yaw, gain, gainE, nodes, live: false };
+      return { gain, gainE, nodes, set: -1, target: 0, silentSince: 0, readyAt: 0 };
     });
-    this.split = split;
-    this.#route(w0);
+    this.nearLen = near.channels[0].length / fs;
+    this.#update(this.yaw, true);
 
     // shared diffuse tail
     const [t0, t1, t2, t3] = tail.channels;
@@ -110,45 +127,80 @@ export class SpatialEngine {
     return { sampleRate: fs, layout: this.manifest.layout, yaws: this.yaws };
   }
 
-  // linear cross-fade weights between the two nearest pre-rendered yaws
-  #weights(yaw) {
-    const ys = this.yaws || this.manifest.yaws;
+  // index of the lower grid orientation of the pair that brackets `yaw`
+  #pair(yaw) {
+    const ys = this.yaws;
     const y = Math.min(Math.max(yaw, ys[0]), ys[ys.length - 1]);
-    const w = ys.map(() => 0);
     let i = 0;
     while (i < ys.length - 2 && y > ys[i + 1]) i++;
-    const t = (y - ys[i]) / (ys[i + 1] - ys[i]);
-    w[i] = 1 - t;
-    w[i + 1] = t;
-    return w;
+    return { i, t: (y - ys[i]) / (ys[i + 1] - ys[i]) };
   }
 
-  // Only orientations in use (and their neighbours) receive signal, so the
-  // browser runs a handful of convolvers instead of all of them.
-  #route(w) {
-    const want = new Set();
-    w.forEach((v, k) => { if (v > 0) [k - 1, k, k + 1].forEach((j) => want.add(j)); });
-    this.sets.forEach((s, k) => {
-      if (want.has(k) && !s.live) {
-        this.split.connect(s.nodes[0], 0); this.split.connect(s.nodes[2], 0);
-        this.split.connect(s.nodes[1], 1); this.split.connect(s.nodes[3], 1);
-        s.live = true;
-        clearTimeout(s.off);
-      } else if (!want.has(k) && s.live && !s.off) {
-        // disconnect once its gain has faded out and the 0.3 s response has rung down
-        s.off = setTimeout(() => {
-          s.off = null;
-          if (this.sets[k].gain.gain.value > 1e-4) return;
-          for (const [node, ch] of [[s.nodes[0], 0], [s.nodes[2], 0], [s.nodes[1], 1], [s.nodes[3], 1]]) {
-            try { this.split.disconnect(node, ch); } catch { /* already gone */ }
-          }
-          s.live = false;
-        }, 800);
-      } else if (want.has(k) && s.off) {
-        clearTimeout(s.off);
-        s.off = null;
+  #load(slot, set, now, initial) {
+    slot.set = set;
+    this.bufs[set].forEach((b, j) => { slot.nodes[j].buffer = b; });
+    // a freshly loaded convolver has no input history; it may only be heard
+    // once a full response length of signal has passed through it
+    slot.readyAt = initial ? 0 : now + this.nearLen + 0.02;
+  }
+
+  // Keep the orientations around the head in the slots, then set the gains.
+  #update(yaw, initial = false) {
+    // with no signal flowing (paused / suspended) nothing can be heard, so
+    // responses may be swapped and gains set instantly
+    initial = initial || this.ctx.state !== 'running' || this.audio.paused;
+    const now = this.ctx.currentTime;
+    const n = this.yaws.length;
+    const { i, t } = this.#pair(yaw);
+    // wanted window, nearest first: i, i+1, i-1, i+2, i-2, i+3, ...
+    const want = [i, i + 1];
+    for (let d = 1; want.length < SLOTS; d++) { want.push(i - d, i + 1 + d); }
+    const wanted = want.filter((k) => k >= 0 && k < n).slice(0, SLOTS);
+    const slotOf = new Map(this.slots.filter((s) => s.set >= 0).map((s) => [s.set, s]));
+
+    for (const k of wanted) {
+      if (slotOf.has(k)) continue;
+      // a slot is reusable when its set is no longer wanted and it has been
+      // silent long enough (gain fully decayed), so swapping its response is inaudible
+      const free = this.slots.find((s) => !wanted.includes(s.set) && s.target === 0
+        && (initial || s.set < 0 || now - s.silentSince > SWAP_AFTER));
+      if (!free) break;
+      this.#load(free, k, now, initial);
+      slotOf.set(k, free);
+    }
+
+    // cross-fade weights for the bracketing pair; if that orientation is not
+    // loaded and warmed up yet (very fast turn), its weight goes to the nearest
+    // ready orientation, so nothing is ever heard without full signal history
+    const targets = new Map();
+    const ready = [...slotOf].filter(([, s]) => s.readyAt <= now || s.target > 0);
+    const give = (k, w) => {
+      if (w <= 0) return;
+      let best = null, dmin = Infinity;
+      for (const [set, s] of ready) { const d = Math.abs(set - k); if (d < dmin) { dmin = d; best = s; } }
+      if (best) targets.set(best, (targets.get(best) || 0) + w);
+    };
+    give(i, 1 - t);
+    give(i + 1, t);
+
+    // if the wanted orientations are not all loaded and warm yet, come back
+    // by ourselves: the head may already be still and send no more updates
+    clearTimeout(this.retry);
+    const settled = [i, i + 1].every((k) => k >= n || (slotOf.has(k) && slotOf.get(k).readyAt <= now));
+    if (!settled) this.retry = setTimeout(() => this.#update(this.yaw), 30);
+
+    for (const s of this.slots) {
+      const w = targets.get(s) || 0;
+      if (Math.abs(w - s.target) < 1e-6) continue;
+      if (w === 0) s.silentSince = now;
+      s.target = w;
+      if (initial) {
+        for (const g of [s.gain.gain, s.gainE.gain]) { g.cancelScheduledValues(0); g.value = w; }
+        continue;
       }
-    });
+      s.gain.gain.setTargetAtTime(w, now, YAW_TC);
+      s.gainE.gain.setTargetAtTime(w, now, YAW_TC);
+    }
   }
 
   // static loudness match from the manifest table (energy vs. amount)
@@ -188,13 +240,6 @@ export class SpatialEngine {
   /** Head orientation in degrees, + = turned left. The stage stays fixed in the room. */
   setYaw(deg) {
     this.yaw = deg;
-    if (!this.sets) return;
-    const w = this.#weights(deg);
-    this.#route(w);
-    const t = this.ctx.currentTime;
-    this.sets.forEach((s, k) => {
-      s.gain.gain.setTargetAtTime(w[k], t, YAW_TC);
-      s.gainE.gain.setTargetAtTime(w[k], t, YAW_TC);
-    });
+    if (this.slots) this.#update(deg);
   }
 }

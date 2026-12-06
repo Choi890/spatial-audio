@@ -48,12 +48,49 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, HOST, () => {
-  const url = `http://${HOST}:${PORT}/`;
-  console.log(`Spatial  →  ${url}`);
-  if (!process.argv.includes('--no-open')) {
-    const cmd = process.platform === 'win32' ? `start "" "${url}"`
-      : process.platform === 'darwin' ? `open "${url}"` : `xdg-open "${url}"`;
-    exec(cmd);
+function openBrowser(url) {
+  if (process.argv.includes('--no-open')) return;
+  const cmd = process.platform === 'win32' ? `start "" "${url}"`
+    : process.platform === 'darwin' ? `open "${url}"` : `xdg-open "${url}"`;
+  exec(cmd);
+}
+
+// Is a Spatial server already answering on this port?
+async function isSpatial(port) {
+  try {
+    const r = await fetch(`http://${HOST}:${port}/profiles/manifest.json`, { signal: AbortSignal.timeout(1500) });
+    return r.ok && typeof (await r.json()).yaws !== 'undefined';
+  } catch {
+    return false;
   }
-});
+}
+
+function listen(port, triesLeft) {
+  const onListening = () => {
+    server.off('error', onError);
+    const url = `http://${HOST}:${port}/`;
+    console.log(`Spatial  →  ${url}   (Ctrl+C to stop)`);
+    openBrowser(url);
+  };
+  const onError = async (err) => {
+    server.off('listening', onListening);
+    if (err.code !== 'EADDRINUSE') throw err;
+    if (await isSpatial(port)) {
+      // started twice (e.g. start.bat double-clicked again): reuse the running one
+      const url = `http://${HOST}:${port}/`;
+      console.log(`Spatial is already running  →  ${url}`);
+      openBrowser(url);
+      setTimeout(() => process.exit(0), 300);
+    } else if (triesLeft > 0) {
+      console.log(`port ${port} is busy, trying ${port + 1}`);
+      listen(port + 1, triesLeft - 1);
+    } else {
+      throw err;
+    }
+  };
+  server.once('error', onError);
+  server.once('listening', onListening);
+  server.listen(port, HOST);
+}
+
+listen(PORT, 10);
