@@ -1,0 +1,16 @@
+{
+  "name": "spatial-audio",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Local spatial-audio player: a pre-built binaural space laid over any song, without altering its timbre or dynamics.",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "build:profile": "python tools/build_profiles.py",
+    "verify": "python tools/verify.py",
+    "test:e2e": "python tools/e2e.py"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

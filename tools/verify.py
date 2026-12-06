@@ -1,0 +1,209 @@
+"""
+Objective checks of the pre-built spatial profile.
+
+1. Timbre   - 1/3-octave magnitude deviation of the rendered sound vs. the
+              original (centre/mono content and wide content).
+2. Dynamics - short-term (400 ms) level trajectory of a strongly dynamic test
+              signal before and after rendering: loudness range and the
+              moment-to-moment level difference must match.
+3. Peaks    - transient crest factor of drum hits (attack preservation).
+"""
+
+import json
+import os
+import struct
+import sys
+
+import numpy as np
+from scipy.signal import fftconvolve
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PROF = os.path.join(ROOT, "web", "profiles")
+
+
+def read_wav_f32(path):
+    with open(path, "rb") as fh:
+        b = fh.read()
+    pos, fmt, data = 12, None, None
+    while pos < len(b):
+        cid, size = b[pos:pos + 4], struct.unpack("<I", b[pos + 4:pos + 8])[0]
+        if cid == b"fmt ":
+            fmt = struct.unpack("<HHIIHH", b[pos + 8:pos + 24])
+        elif cid == b"data":
+            data = np.frombuffer(b[pos + 8:pos + 8 + size], "<f4")
+        pos += 8 + size + (size & 1)
+    nch, fs = fmt[1], fmt[2]
+    return data.reshape(-1, nch).T.astype(float), fs
+
+
+def load_profile(man, fs, yaw=0):
+    """8 x N array for one head orientation: direct (4) + space = early + tail (4)."""
+    files = man["files"][str(fs)]
+    near, fs_n = read_wav_f32(os.path.join(PROF, files["near"]))
+    tail, fs_t = read_wav_f32(os.path.join(PROF, files["tail"]))
+    assert fs_n == fs_t == fs
+    k = man["yaws"].index(yaw) * 8
+    n = max(near.shape[1], tail.shape[1])
+    ir = np.zeros((8, n))
+    ir[0:4, :near.shape[1]] = near[k:k + 4]
+    ir[4:8, :near.shape[1]] += near[k + 4:k + 8]
+    ir[4:8, :tail.shape[1]] += tail
+    return ir
+
+
+def render(x, ir, amount, gain):
+    """x: (2, n). True-stereo convolution exactly as the browser graph does."""
+    L, R = x
+    out = np.zeros((2, len(L) + ir.shape[1] - 1))
+    for ear in (0, 1):
+        for i, src in ((0, L), (1, R)):
+            h = ir[i * 2 + ear] + amount * ir[4 + i * 2 + ear]
+            out[ear] += fftconvolve(src, h)
+    return out[:, :len(L)] * gain
+
+
+def third_oct_db(sig, fs):
+    spec = np.abs(np.fft.rfft(sig)) ** 2
+    f = np.fft.rfftfreq(len(sig), 1 / fs)
+    centres = 1000 * 2 ** (np.arange(-15, 13) / 3)  # 31.5 Hz .. 16 kHz
+    out = []
+    for c in centres:
+        m = (f >= c * 2 ** (-1 / 6)) & (f < c * 2 ** (1 / 6))
+        out.append(10 * np.log10(np.mean(spec[m]) + 1e-20))
+    return centres, np.array(out)
+
+
+def st_level(x, fs, win=0.4, hop=0.1):
+    n, h = int(win * fs), int(hop * fs)
+    e = np.sum(x ** 2, axis=0)
+    lv = [10 * np.log10(np.mean(e[i:i + n]) + 1e-12) for i in range(0, e.size - n, h)]
+    return np.array(lv)
+
+
+def main():
+    with open(os.path.join(PROF, "manifest.json"), encoding="utf-8") as fh:
+        man = json.load(fh)
+    fs = 48000
+    ir = load_profile(man, fs, 0)
+    loud = man["loudness"][str(fs)]
+    rng = np.random.default_rng(1)
+    ok = True
+
+    for amount in (0.0, 1.0):
+        comp = 1 / np.sqrt(loud[f"{amount:.2f}"])
+        print(f"\n=== amount {amount:.0%}  (static gain {20 * np.log10(comp):+.2f} dB) ===")
+
+        # ---- 1. timbre ----------------------------------------------------
+        n = fs * 8
+        pink = np.fft.irfft(np.fft.rfft(rng.standard_normal(n)) /
+                            np.sqrt(np.maximum(np.fft.rfftfreq(n, 1 / fs), 20)), n)
+        pink /= np.std(pink)
+        for label, x in (("centre (mono) ", np.stack([pink, pink])),
+                         ("wide (L only)  ", np.stack([pink, 0 * pink]))):
+            y = render(x, ir, amount, comp)
+            c, a = third_oct_db(np.concatenate([x[0], x[1]]), fs)
+            _, b = third_oct_db(np.concatenate([y[0], y[1]]), fs)
+            d = b - a
+            sel = (c >= 40) & (c <= 16000)
+            d = d - np.mean(d[(c >= 200) & (c <= 4000)])
+            dev = np.max(np.abs(d[sel]))
+            print(f"  timbre {label}: max 1/3-oct deviation 40 Hz-16 kHz = {dev:4.2f} dB"
+                  f"   (rms {np.sqrt(np.mean(d[sel] ** 2)):.2f} dB)")
+            if amount == 0.0 and dev > 3.0:
+                ok = False
+
+        # ---- 2. dynamics --------------------------------------------------
+        t = np.arange(fs * 30) / fs
+        env = 10 ** ((-30 + 28 * (0.5 + 0.5 * np.sin(2 * np.pi * t / 7.0))) / 20)  # 28 dB swells
+        env *= np.where((t % 10) < 1.0, 0.05, 1.0)                                  # sudden drops
+        mus = rng.standard_normal((2, t.size)) * 0.3 + rng.standard_normal(t.size) * 0.7
+        x = mus * env
+        y = render(x, ir, amount, comp)
+        lx, ly = st_level(x, fs), st_level(y, fs)
+        lra = lambda v: np.percentile(v, 95) - np.percentile(v, 10)
+        diff = ly - lx
+        print(f"  dynamics: LRA in {lra(lx):5.2f} LU -> out {lra(ly):5.2f} LU ;"
+              f" level-tracking error sd {np.std(diff):.2f} dB, p99 |err| {np.percentile(np.abs(diff - diff.mean()), 99):.2f} dB")
+        if abs(lra(lx) - lra(ly)) > 1.0:
+            ok = False
+
+        # ---- 3. transients ------------------------------------------------
+        k = np.zeros(fs * 4)
+        for s in range(0, k.size - fs // 2, fs // 2):
+            tt = np.arange(fs // 4) / fs
+            k[s:s + tt.size] += np.sin(2 * np.pi * (55 + 90 * np.exp(-tt * 40)) * tt) * np.exp(-tt * 18)
+            k[s:s + 200] += rng.standard_normal(200) * np.exp(-np.arange(200) / 40) * 0.5
+        x = np.stack([k, k]) * 0.9
+        y = render(x, ir, amount, comp)
+        cf = lambda v: 20 * np.log10(np.max(np.abs(v)) / np.sqrt(np.mean(v ** 2)))
+        def env_crest(v):
+            e = np.sum(np.atleast_2d(v) ** 2, axis=0)
+            w = int(0.001 * fs)
+            env = np.convolve(e, np.ones(w) / w, mode="same")
+            return 10 * np.log10(np.max(env) / np.mean(env))
+        print(f"  transients: sample-peak crest in {cf(x):5.2f} dB -> out {cf(y):5.2f} dB ;"
+              f" 1 ms envelope crest (punch) in {env_crest(x):5.2f} dB -> out {env_crest(y):5.2f} dB")
+        if abs(env_crest(x) - env_crest(y)) > 1.5:
+            ok = False
+
+    # ---- 4. spatial impression ---------------------------------------------
+    print("\n=== spatial impression (amount 100%) ===")
+
+    def iacc(l, r, a, b):
+        l, r = l[int(a * fs):int(b * fs)], r[int(a * fs):int(b * fs)]
+        lag = int(0.001 * fs)
+        c = np.correlate(l, np.pad(r, lag), mode="valid")
+        return np.max(np.abs(c)) / np.sqrt(np.sum(l * l) * np.sum(r * r))
+
+    for label, (wl, wr) in (("centre source", (1, 1)), ("wide source  ", (1, 0))):
+        el = wl * (ir[0] + ir[4]) + wr * (ir[2] + ir[6])
+        er = wl * (ir[1] + ir[5]) + wr * (ir[3] + ir[7])
+        print(f"  {label}: IACC early(0-80ms) {iacc(el, er, 0, 0.08):.2f}  late(80ms-) {iacc(el, er, 0.08, 1.0):.2f}"
+              f"   [plain headphones: 1.00 / in-head]")
+    # interaural cues of the front stage, input L only, direct component
+    l, r = ir[0], ir[1]
+    lag = int(0.001 * fs)
+    c = np.correlate(l, np.pad(r, lag), mode="valid")
+    itd = (lag - np.argmax(np.abs(c))) / fs * 1e6
+    ild = 10 * np.log10(np.sum(l ** 2) / np.sum(r ** 2))
+    print(f"  front-left virtual speaker: ITD {itd:+.0f} us, ILD {ild:+.1f} dB   [real speaker at 30 deg: ~250 us]")
+    e_dir = np.sum(ir[0:4] ** 2)
+    e_sp = np.sum(ir[4:8] ** 2)
+    print(f"  direct-to-space energy ratio {10 * np.log10(e_dir / e_sp):+.1f} dB")
+
+    # ---- 5. head tracking: the stage must stay put in the room -------------
+    print("\n=== head tracking (pre-rendered orientations, direct sound of a centre source) ===")
+    print("  head yaw |  ITD      | ILD")
+    n = 1 << 16
+    base = {}
+    for yaw in man["yaws"]:
+        h = load_profile(man, fs, yaw)
+        el, er = h[0] + h[2], h[1] + h[3]          # centre (mono) source, direct part
+        lag = int(0.001 * fs)
+        c = np.correlate(el, np.pad(er, lag), mode="valid")
+        itd = (lag - np.argmax(np.abs(c))) / fs * 1e6
+        ild = 10 * np.log10(np.sum(el ** 2) / np.sum(er ** 2))
+        spec = np.abs(np.fft.rfft(el, n)) ** 2 + np.abs(np.fft.rfft(er, n)) ** 2
+        fr = np.fft.rfftfreq(n, 1 / fs)
+        cs = 1000 * 2 ** (np.arange(-12, 13) / 3)
+        b = np.array([10 * np.log10(np.mean(spec[(fr >= c_ * 2 ** -(1 / 6)) & (fr < c_ * 2 ** (1 / 6))])) for c_ in cs])
+        base[yaw] = b
+        if yaw % 20 == 0:
+            print(f"  {yaw:+4d} deg | {itd:+5.0f} us | {ild:+5.1f} dB")
+    b0 = base[0]
+    devs = {y: np.sqrt(np.mean((b - b0 - np.mean(b - b0)) ** 2)) for y, b in base.items()}
+    print("  overall timbre change when turning the head (rms dB): "
+          + ", ".join(f"{y:+d}: {v:.1f}" for y, v in devs.items() if y % 20 == 0))
+    # sign check: turning the head left moves the stage to the right ear
+    h = load_profile(man, fs, 30)
+    el, er = h[0] + h[2], h[1] + h[3]
+    if not np.sum(er ** 2) > np.sum(el ** 2):
+        print("  !! head-turn direction is wrong")
+        ok = False
+
+    print("\nRESULT:", "PASS" if ok else "FAIL")
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()

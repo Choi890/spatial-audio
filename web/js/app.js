@@ -1,0 +1,307 @@
+import { SpatialEngine } from './engine.js';
+import { HeadTracker } from './headtrack.js';
+
+const $ = (id) => document.getElementById(id);
+const audio = $('audio');
+const engine = new SpatialEngine(audio);
+
+const ui = {
+  app: document.querySelector('.app'),
+  title: $('title'), subtitle: $('subtitle'), meta: $('meta'),
+  open: $('open'), file: $('file'), drop: $('drop'),
+  seek: $('seek'), cur: $('cur'), dur: $('dur'),
+  play: $('play'), prev: $('prev'), next: $('next'),
+  mSpatial: $('m-spatial'), mOriginal: $('m-original'),
+  controls: document.querySelector('.controls'),
+  amount: $('amount'), amountV: $('amount-v'),
+  queue: $('queue'),
+  track: $('track'), trackLabel: $('track-label'),
+};
+
+const state = { tracks: [], index: -1, seeking: false, layout: null };
+
+// ---------------------------------------------------------------- engine
+let engineInfo = null;
+async function ensureEngine() {
+  if (engineInfo) return engineInfo;
+  try {
+    engineInfo = await engine.init();
+    state.layout = engineInfo.layout;
+    ui.meta.textContent = `${(engineInfo.sampleRate / 1000).toFixed(1)} kHz · 32-bit float · 헤드폰 권장`;
+  } catch (err) {
+    console.error(err);
+    ui.meta.textContent = '공간 프로필을 불러오지 못했습니다';
+    throw err;
+  }
+  return engineInfo;
+}
+// load the profile early so the first play is instant (context resumes on gesture)
+ensureEngine().catch(() => {});
+
+// ---------------------------------------------------------------- tracks
+const AUDIO_EXT = /\.(flac|wav|wave|aiff?|m4a|alac|aac|mp3|ogg|oga|opus|webm|caf)$/i;
+
+function parseName(file) {
+  const base = file.name.replace(/\.[^.]+$/, '').replace(/_/g, ' ').trim();
+  const m = base.match(/^(.+?)\s+-\s+(.+)$/);
+  return m ? { artist: m[1].replace(/^\d+[\s.]+/, ''), title: m[2] } : { artist: '', title: base.replace(/^\d+[\s.-]+/, '') || base };
+}
+
+function addFiles(list) {
+  const files = [...list].filter((f) => f.type.startsWith('audio/') || AUDIO_EXT.test(f.name));
+  if (!files.length) return;
+  files.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+  const first = state.tracks.length;
+  for (const f of files) state.tracks.push({ file: f, url: null, ...parseName(f) });
+  renderQueue();
+  if (state.index < 0 || audio.paused) load(first, true);
+}
+
+function load(i, autoplay) {
+  if (i < 0 || i >= state.tracks.length) return;
+  const prev = state.tracks[state.index];
+  if (prev && prev.url && state.index !== i) { URL.revokeObjectURL(prev.url); prev.url = null; }
+  state.index = i;
+  const t = state.tracks[i];
+  t.url = t.url || URL.createObjectURL(t.file);
+  audio.src = t.url;
+  ui.title.textContent = t.title;
+  ui.subtitle.textContent = t.artist || t.file.name;
+  document.title = `${t.title} · Spatial`;
+  [ui.play, ui.seek].forEach((el) => (el.disabled = false));
+  ui.prev.disabled = i === 0;
+  ui.next.disabled = i === state.tracks.length - 1;
+  renderQueue();
+  if ('mediaSession' in navigator) {
+    navigator.mediaSession.metadata = new MediaMetadata({ title: t.title, artist: t.artist || '', album: 'Spatial' });
+  }
+  if (autoplay) play();
+}
+
+function renderQueue() {
+  ui.queue.replaceChildren();
+  if (state.tracks.length < 2) return;
+  state.tracks.forEach((t, i) => {
+    const li = document.createElement('li');
+    if (i === state.index) li.className = 'cur';
+    const n = document.createElement('span'); n.className = 'n'; n.textContent = String(i + 1);
+    const s = document.createElement('span'); s.className = 't';
+    s.textContent = t.artist ? `${t.title} — ${t.artist}` : t.title;
+    li.append(n, s);
+    li.addEventListener('click', () => load(i, true));
+    ui.queue.append(li);
+  });
+}
+
+// ---------------------------------------------------------------- transport
+async function play() {
+  try {
+    await ensureEngine();
+    await engine.resume();
+    await audio.play();
+  } catch (err) {
+    if (err && err.name !== 'AbortError') console.error(err);
+  }
+}
+const toggle = () => (audio.paused ? play() : audio.pause());
+
+ui.play.addEventListener('click', toggle);
+ui.prev.addEventListener('click', () => (audio.currentTime > 3 ? (audio.currentTime = 0) : load(state.index - 1, true)));
+ui.next.addEventListener('click', () => load(state.index + 1, true));
+audio.addEventListener('play', () => ui.app.classList.add('playing'));
+audio.addEventListener('pause', () => ui.app.classList.remove('playing'));
+audio.addEventListener('ended', () => {
+  if (state.index < state.tracks.length - 1) load(state.index + 1, true);
+});
+audio.addEventListener('error', () => {
+  if (state.index < 0) return;
+  ui.subtitle.textContent = '이 형식은 브라우저에서 재생할 수 없습니다';
+});
+
+const fmt = (s) => {
+  if (!isFinite(s)) return '0:00';
+  s = Math.floor(s);
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), x = String(s % 60).padStart(2, '0');
+  return h ? `${h}:${String(m).padStart(2, '0')}:${x}` : `${m}:${x}`;
+};
+const setFill = (el) => el.style.setProperty('--p', `${((el.value - el.min) / (el.max - el.min)) * 100}%`);
+
+audio.addEventListener('loadedmetadata', () => { ui.dur.textContent = fmt(audio.duration); });
+audio.addEventListener('timeupdate', () => {
+  if (state.seeking || !audio.duration) return;
+  ui.seek.value = Math.round((audio.currentTime / audio.duration) * 1000);
+  setFill(ui.seek);
+  ui.cur.textContent = fmt(audio.currentTime);
+});
+ui.seek.addEventListener('input', () => {
+  state.seeking = true;
+  setFill(ui.seek);
+  ui.cur.textContent = fmt((ui.seek.value / 1000) * (audio.duration || 0));
+});
+ui.seek.addEventListener('change', () => {
+  if (audio.duration) audio.currentTime = (ui.seek.value / 1000) * audio.duration;
+  state.seeking = false;
+});
+
+// ---------------------------------------------------------------- spatial controls
+function setSpatial(on) {
+  engine.setSpatial(on);
+  ui.mSpatial.classList.toggle('on', on);
+  ui.mOriginal.classList.toggle('on', !on);
+  ui.mSpatial.setAttribute('aria-pressed', String(on));
+  ui.mOriginal.setAttribute('aria-pressed', String(!on));
+  ui.controls.classList.toggle('bypass', !on);
+  field.target = on ? 1 : 0;
+}
+ui.mSpatial.addEventListener('click', () => setSpatial(true));
+ui.mOriginal.addEventListener('click', () => setSpatial(false));
+
+ui.amount.addEventListener('input', () => {
+  const v = Number(ui.amount.value);
+  ui.amountV.textContent = String(v);
+  setFill(ui.amount);
+  engine.setAmount(v / 100);
+  field.amount = v / 100;
+});
+setFill(ui.amount);
+
+// ---------------------------------------------------------------- head tracking
+const TRACK_TEXT = {
+  off: '머리 추적', loading: '준비 중…', calibrating: '정면을 바라보세요',
+  tracking: '머리 추적 중', denied: '카메라를 쓸 수 없음',
+};
+const tracker = new HeadTracker(
+  (yaw) => { engine.setYaw(yaw); field.yaw = yaw; },
+  (st) => {
+    ui.trackLabel.textContent = TRACK_TEXT[st] || TRACK_TEXT.off;
+    const on = st === 'tracking' || st === 'calibrating' || st === 'loading';
+    ui.track.classList.toggle('on', on);
+    ui.track.setAttribute('aria-pressed', String(on));
+  },
+);
+async function toggleTracking() {
+  if (tracker.running) { tracker.stop(); return; }
+  try {
+    await ensureEngine();
+    await tracker.start();
+  } catch (err) {
+    console.error(err);
+    setTimeout(() => { if (!tracker.running) ui.trackLabel.textContent = TRACK_TEXT.off; }, 2500);
+  }
+}
+ui.track.addEventListener('click', toggleTracking);
+
+// ---------------------------------------------------------------- files
+ui.open.addEventListener('click', () => ui.file.click());
+ui.file.addEventListener('change', () => { addFiles(ui.file.files); ui.file.value = ''; });
+
+let dragDepth = 0;
+window.addEventListener('dragenter', (e) => { e.preventDefault(); dragDepth++; ui.drop.classList.add('show'); });
+window.addEventListener('dragleave', () => { if (--dragDepth <= 0) { dragDepth = 0; ui.drop.classList.remove('show'); } });
+window.addEventListener('dragover', (e) => e.preventDefault());
+window.addEventListener('drop', (e) => {
+  e.preventDefault();
+  dragDepth = 0;
+  ui.drop.classList.remove('show');
+  addFiles(e.dataTransfer.files);
+});
+
+// ---------------------------------------------------------------- keys & media keys
+window.addEventListener('keydown', (e) => {
+  if (e.target instanceof HTMLInputElement && e.target.type !== 'range') return;
+  if (e.code === 'Space') { e.preventDefault(); if (state.index >= 0) toggle(); }
+  else if (e.code === 'KeyB') setSpatial(!engine.spatial);
+  else if (e.code === 'KeyH') toggleTracking();
+  else if (e.code === 'KeyC' && tracker.running) tracker.recenter();
+  else if (e.code === 'ArrowRight' && e.target === document.body) audio.currentTime = Math.min(audio.duration || 0, audio.currentTime + 5);
+  else if (e.code === 'ArrowLeft' && e.target === document.body) audio.currentTime = Math.max(0, audio.currentTime - 5);
+});
+if ('mediaSession' in navigator) {
+  navigator.mediaSession.setActionHandler('play', play);
+  navigator.mediaSession.setActionHandler('pause', () => audio.pause());
+  navigator.mediaSession.setActionHandler('previoustrack', () => load(state.index - 1, true));
+  navigator.mediaSession.setActionHandler('nexttrack', () => load(state.index + 1, true));
+}
+
+// ---------------------------------------------------------------- field view
+// A quiet top-down view of the virtual sound field. It is decorative only and
+// reads nothing from the audio.
+const canvas = $('field');
+const g = canvas.getContext('2d');
+const field = { mix: 1, target: 1, amount: 1, yaw: 0, t0: performance.now() };
+
+function resize() {
+  const r = canvas.getBoundingClientRect();
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.round(r.width * dpr);
+  canvas.height = Math.round(r.height * dpr);
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+new ResizeObserver(resize).observe(canvas);
+
+function draw(now) {
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  const cx = w / 2, cy = h / 2, R = Math.min(w, h) * 0.46;
+  field.mix += (field.target - field.mix) * 0.08;
+  const mix = field.mix, playing = !audio.paused;
+  g.clearRect(0, 0, w, h);
+
+  // guide rings
+  g.lineWidth = 1;
+  for (const k of [0.36, 0.68, 1]) {
+    g.strokeStyle = `rgba(233,231,228,${0.05 + 0.02 * mix})`;
+    g.beginPath(); g.arc(cx, cy, R * k, 0, Math.PI * 2); g.stroke();
+  }
+
+  // slow expanding wave fronts while playing in spatial mode
+  if (playing && mix > 0.01) {
+    const period = 3200;
+    for (let i = 0; i < 3; i++) {
+      const p = (((now - field.t0) / period) + i / 3) % 1;
+      g.strokeStyle = `rgba(185,198,255,${(1 - p) * 0.16 * mix * Math.min(1, 0.35 + field.amount * 0.65)})`;
+      g.beginPath(); g.arc(cx, cy, R * (0.12 + p * 0.88), 0, Math.PI * 2); g.stroke();
+    }
+  }
+
+  // virtual speakers (az: + = left, 0 = front/up)
+  if (state.layout) {
+    for (const s of state.layout) {
+      const a = (s.az * Math.PI) / 180, el = (s.el * Math.PI) / 180;
+      const front = s.role === 'front';
+      const rr = R * (front ? 0.68 : 0.68 + 0.32 * Math.min(1, s.gain * 3)) * Math.cos(el) ** 0.6;
+      const x = cx - Math.sin(a) * rr, y = cy - Math.cos(a) * rr;
+      const alpha = front ? 0.9 : (0.25 + 0.5 * s.gain / 0.3) * Math.min(1, field.amount);
+      g.globalAlpha = Math.max(0, alpha * mix);
+      if (front) {
+        g.fillStyle = '#e9e7e4';
+        g.beginPath(); g.arc(x, y, 4.5, 0, Math.PI * 2); g.fill();
+      } else {
+        g.strokeStyle = s.role === 'top' ? '#b9c6ff' : '#e9e7e4';
+        g.beginPath(); g.arc(x, y, s.role === 'top' ? 3.2 : 4, 0, Math.PI * 2); g.stroke();
+        if (s.role === 'top') { g.beginPath(); g.arc(x, y, 7, 0, Math.PI * 2); g.globalAlpha *= 0.4; g.stroke(); }
+      }
+      g.globalAlpha = 1;
+    }
+  }
+
+  // listener
+  g.fillStyle = '#e9e7e4';
+  // the head turns, the stage stays where it is
+  g.beginPath(); g.arc(cx, cy, 7.5, 0, Math.PI * 2); g.fill();
+  g.save();
+  g.translate(cx, cy);
+  g.rotate((-field.yaw * Math.PI) / 180);
+  g.globalAlpha = 0.55;
+  g.beginPath(); g.moveTo(-3.5, -12); g.lineTo(0, -16.5); g.lineTo(3.5, -12); g.closePath(); g.fill();
+  g.restore();
+  g.globalAlpha = 1;
+  // headphone-only view when bypassed: sound sits at the ears
+  if (mix < 0.99) {
+    g.globalAlpha = 1 - mix;
+    g.fillStyle = '#86868e';
+    for (const sx of [-1, 1]) { g.beginPath(); g.arc(cx + sx * 15, cy, 3, 0, Math.PI * 2); g.fill(); }
+    g.globalAlpha = 1;
+  }
+  requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
