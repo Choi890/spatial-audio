@@ -11,6 +11,16 @@ npm start            # 또는 start.bat 더블클릭 → http://127.0.0.1:5173
 
 음악 파일(FLAC, WAV, ALAC/M4A, MP3, AAC, OGG/Opus…)을 창에 끌어다 놓으면 바로 재생됩니다. **헤드폰으로 들으세요.**
 
+공간 프로필(`web/profiles/*.wav`, 약 40 MB)은 [Git LFS](https://git-lfs.com)로 저장되어 있습니다. 받는 방법은 다음과 같습니다.
+
+```bash
+git lfs install                 # 처음 한 번
+git clone https://github.com/Choi890/spatial-audio-pre.git
+# 이미 LFS 없이 받았다면, 그 폴더에서: git lfs pull
+```
+
+LFS 없이 받으면 프로필 대신 작은 안내 파일만 생깁니다. 이때는 서버가 시작할 때 위 방법을 안내합니다.
+
 | 키 | 동작 |
 |---|---|
 | Space | 재생 / 일시정지 |
@@ -115,9 +125,11 @@ server.js                 의존성 없는 로컬 서버
 ## 프로필 다시 만들기
 
 ```bash
-npm run build:profile   # python, numpy 필요
+npm run build:profile   # python, numpy, scipy 필요
 npm run verify
 npm run test:e2e        # Chrome 또는 Edge 필요
 npm run test:headtrack
 npm run test:glitch     # Chrome 또는 Edge 필요
 ```
+
+새로 만든 프로필은 커밋하면 자동으로 LFS에 올라갑니다(`.gitattributes`). 그래서 프로필을 여러 번 바꿔도 Git 기록 자체는 커지지 않고, 파일 내용은 LFS 저장소에 따로 쌓입니다.

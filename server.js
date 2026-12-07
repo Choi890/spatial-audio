@@ -48,6 +48,32 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+// The spatial profiles are stored with Git LFS. A copy made without LFS
+// (git without git-lfs, or some ZIP downloads) holds small text pointers
+// instead of the WAV files: say so plainly instead of failing in the page.
+async function checkProfiles() {
+  const dir = join(ROOT, 'profiles');
+  let names = [];
+  try { names = (await fs.readdir(dir)).filter((n) => n.endsWith('.wav')); } catch { /* reported by the page */ }
+  const pointers = [];
+  for (const n of names) {
+    const fh = await fs.open(join(dir, n), 'r');
+    const { buffer, bytesRead } = await fh.read(Buffer.alloc(64), 0, 64, 0);
+    await fh.close();
+    if (buffer.subarray(0, bytesRead).toString('latin1').startsWith('version https://git-lfs')) pointers.push(n);
+  }
+  if (!names.length || pointers.length) {
+    console.warn([
+      '',
+      '  ! 공간 프로필(web/profiles/*.wav)이 없습니다. Git LFS로 저장된 파일이라 따로 받아야 합니다.',
+      '    1) https://git-lfs.com 에서 Git LFS 설치',
+      '    2) 이 폴더에서:  git lfs install  그리고  git lfs pull',
+      '    (또는 Python이 있다면:  npm run build:profile  으로 직접 만들 수 있습니다)',
+      '',
+    ].join('\n'));
+  }
+}
+
 function openBrowser(url) {
   if (process.argv.includes('--no-open')) return;
   const cmd = process.platform === 'win32' ? `start "" "${url}"`
@@ -93,4 +119,4 @@ function listen(port, triesLeft) {
   server.listen(port, HOST);
 }
 
-listen(PORT, 10);
+checkProfiles().finally(() => listen(PORT, 10));
