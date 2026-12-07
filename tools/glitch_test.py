@@ -2,8 +2,9 @@
 Click / dropout test for head tracking, in headless Chrome.
 
 Scenarios: still, slow movement, a fast head shake (~380 deg/s), the same
-with a busy main thread, and a fast turn followed by a held head (the engine
-must settle on the held direction without further updates).
+with a busy main thread, a fast turn followed by a held head (the engine
+must settle on the held direction without further updates), and switching
+the measured head (HRTF) twice while playing.
 
 A band-limited test signal (all content < 4 kHz) is played through the real
 engine while the head yaw is swept continuously (+-45 deg, 60 updates/s, as a
@@ -60,7 +61,11 @@ async function run(mode) {
   await audio.play();
   const t0 = performance.now();
   let held = false;
-  const timer = mode === 'still' ? null : setInterval(() => {
+  if (mode === 'hrtf') {   // switch the measured head twice while playing
+    setTimeout(() => eng.setHrtf('h003'), 3000);
+    setTimeout(() => eng.setHrtf('ku100'), 6500);
+  }
+  const timer = mode === 'still' || mode === 'hrtf' ? null : setInterval(() => {
     const t = (performance.now() - t0) / 1000;
     if (mode === 'hold') { if (t < 3) eng.setYaw(60 * Math.sin(2 * Math.PI * t)); else if (!held) { held = true; eng.setYaw(37); } }
     else if (mode === 'move') eng.setYaw(45 * Math.sin(2 * Math.PI * t / 2.5) + 3 * Math.sin(2 * Math.PI * t * 1.7));
@@ -71,6 +76,7 @@ async function run(mode) {
   clearInterval(timer);
   // after a fast turn and a still head, the engine must settle on the held direction by itself
   const w = new Map(eng.slots.map((s) => [eng.yaws[s.set], s.target]));
+  const hid = mode === 'hrtf' ? `&hid=${eng.set.id}` : '';
   const settle = mode === 'hold' ? `&w35=${(w.get(35) || 0).toFixed(3)}&w40=${(w.get(40) || 0).toFixed(3)}` : '';
   await new Promise((r) => setTimeout(r, 300));   // let queued blocks arrive
   on = false;
@@ -78,10 +84,10 @@ async function run(mode) {
   const out = new Float32Array(2 * n);
   let o = 0; for (const a of chunks[0]) { out.set(a, o); o += a.length; }
   for (const a of chunks[1]) { out.set(a, o); o += a.length; }
-  await post(`/_g/result?mode=${mode}&fs=${ctx.sampleRate}&n=${n}${settle}`, out.buffer);
+  await post(`/_g/result?mode=${mode}&fs=${ctx.sampleRate}&n=${n}${settle}${hid}`, out.buffer);
   await ctx.close();
 }
-try { for (const m of ['still', 'move', 'fast', 'fast+load', 'hold']) await run(m); await post('/_g/done', 'ok'); }
+try { for (const m of ['still', 'move', 'fast', 'fast+load', 'hold', 'hrtf']) await run(m); await post('/_g/done', 'ok'); }
 catch (e) { await post('/_g/done', 'ERR ' + e); }
 </script></body></html>"""
 
@@ -129,6 +135,8 @@ def main():
             if self.path.startswith("/_g/result"):
                 from urllib.parse import unquote
                 q = dict(p.split("=") for p in unquote(self.path.split("?")[1]).split("&"))
+                if "hid" in q:
+                    results["hid"] = q["hid"]
                 if "w35" in q:
                     results["settle"] = (float(q["w35"]), float(q["w40"]))
                 results[q["mode"]] = np.frombuffer(body, "<f4").reshape(2, int(q["n"])).astype(float)
@@ -162,7 +170,7 @@ def main():
 
     hp = butter(8, 12000, btype="high", fs=FS, output="sos")
     ok = True
-    for mode in ("still", "move", "fast", "fast+load", "hold"):
+    for mode in ("still", "move", "fast", "fast+load", "hold", "hrtf"):
         y = results[mode]
         keep = np.max(np.abs(y), axis=0) > 1e-4
         y = y[:, np.argmax(keep):len(keep) - np.argmax(keep[::-1])]     # trim leading/trailing silence
@@ -181,6 +189,9 @@ def main():
     print(f"\nhold: after a fast turn, head held at +37 deg -> weights 35 deg {w35:.3f},"
           f" 40 deg {w40:.3f} (expected 0.600 / 0.400): {'settled' if settled else 'NOT settled'}")
     ok &= settled
+    switched = results.get("hid") == "ku100"
+    print(f"hrtf: switched while playing -> active set at the end: {results.get('hid')} (expected ku100)")
+    ok &= switched
     print("\nGLITCH TEST:", "PASS" if ok else "FAIL")
     return 0 if ok else 1
 

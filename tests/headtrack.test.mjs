@@ -57,4 +57,49 @@ assert.ok(ms <= 250, `turn latency ${ms.toFixed(0)} ms`);
 feed(-23, 120);
 assert.ok(Math.abs(yaw + 30) < 1.0, `right turn: ${yaw.toFixed(2)}`);
 
+// ---- motion-to-sound: a natural head turn through the whole delay chain ----
+// The camera sees the head at capture time; the pose arrives FRAME_AGE ms
+// later; what the tracker outputs is heard AUDIO ms after that. Compare the
+// heard direction with the true head direction over time.
+const FRAME_AGE = 40, AUDIO = 25;
+const minJerk = (t, t0, dur, a, b) => {
+  const x = Math.min(Math.max((t - t0) / dur, 0), 1);
+  return a + (b - a) * (10 * x ** 3 - 15 * x ** 4 + 6 * x ** 5);
+};
+// turn 0 -> 40 deg in 400 ms, hold, back to -20 deg in 500 ms, hold
+const head = (ms) => (ms < 1500 ? minJerk(ms, 500, 400, 0, 40) : minJerk(ms, 2000, 500, 40, -20));
+function chain(predict) {
+  let out = 0;
+  const tr = new HeadTracker((y) => { out = y; }, null, () => AUDIO / 1000);
+  tr.predict = predict;
+  tr.running = true;
+  tr.offset = 0;
+  tr.state = 'tracking';
+  const outs = [];                           // [time the tracker produced it, yaw]
+  for (let cap = 0; cap < 3500; cap += 1000 / 60) {
+    tr.ingest(pose(head(cap), 0.3), cap + FRAME_AGE, FRAME_AGE);
+    outs.push([cap + FRAME_AGE, out]);
+  }
+  // heard direction at time t = latest tracker output from before t - AUDIO
+  const heard = (t) => { let y = 0; for (const [ot, v] of outs) { if (ot <= t - AUDIO) y = v; else break; } return y; };
+  const err = [], lagSearch = [];
+  for (let t = 400; t < 3300; t += 2) err.push(heard(t) - head(t));
+  for (let lag = 0; lag <= 200; lag += 2) {
+    let e = 0;
+    for (let t = 400; t < 3300; t += 4) e += (heard(t) - head(t - lag)) ** 2;
+    lagSearch.push([lag, e]);
+  }
+  const lag = lagSearch.reduce((a, b) => (b[1] < a[1] ? b : a))[0];
+  let over = 0;                              // overshoot past the end positions
+  for (let t = 900; t < 2000; t += 2) over = Math.max(over, heard(t) - 40);
+  for (let t = 2500; t < 3500; t += 2) over = Math.max(over, -20 - heard(t));
+  const rms = Math.sqrt(err.reduce((a, v) => a + v * v, 0) / err.length);
+  return { lag, over, rms };
+}
+const base = chain(false), pred = chain(true);
+assert.ok(pred.lag < base.lag * 0.6, `prediction must cut the motion-to-sound lag: ${base.lag} -> ${pred.lag} ms`);
+assert.ok(pred.over < 2.0, `overshoot when the head stops ${pred.over.toFixed(2)} deg`);
+console.log(`motion-to-sound (camera ${FRAME_AGE} ms + audio ${AUDIO} ms): lag ${base.lag} -> ${pred.lag} ms,` +
+  ` rms error ${base.rms.toFixed(1)} -> ${pred.rms.toFixed(1)} deg, overshoot ${pred.over.toFixed(2)} deg`);
+
 console.log(`head tracking OK: holds direction, holds through face loss, jitter sd ${sd.toFixed(3)} deg, 90% of a 30 deg turn in ${ms.toFixed(0)} ms`);

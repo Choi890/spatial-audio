@@ -80,9 +80,7 @@ def st_level(x, fs, win=0.4, hop=0.1):
     return np.array(lv)
 
 
-def main():
-    with open(os.path.join(PROF, "manifest.json"), encoding="utf-8") as fh:
-        man = json.load(fh)
+def check(man):
     fs = 48000
     ir = load_profile(man, fs, 0)
     loud = man["loudness"][str(fs)]
@@ -165,8 +163,19 @@ def main():
     lag = int(0.001 * fs)
     c = np.correlate(l, np.pad(r, lag), mode="valid")
     itd = (lag - np.argmax(np.abs(c))) / fs * 1e6
+    # below ~1.5 kHz the ITD is the dominant lateral cue (duplex theory):
+    # interaural phase delay over 300 Hz - 1 kHz, + = left ear leads
+    nf = 1 << 15
+    fr = np.fft.rfftfreq(nf, 1 / fs)
+    band = (fr >= 300) & (fr <= 1000)
+    x = np.fft.rfft(l, nf) * np.conj(np.fft.rfft(r, nf))
+    itd_lf = float(np.median(np.unwrap(np.angle(x[band])) / (2 * np.pi * fr[band]))) * 1e6
     ild = 10 * np.log10(np.sum(l ** 2) / np.sum(r ** 2))
-    print(f"  front-left virtual speaker: ITD {itd:+.0f} us, ILD {ild:+.1f} dB   [real speaker at 30 deg: ~250 us]")
+    print(f"  front-left virtual speaker: low-frequency ITD {itd_lf:+.0f} us (broadband peak {itd:+.0f} us),"
+          f" ILD {ild:+.1f} dB   [real speaker at 32 deg: ~300-400 us at low frequencies]")
+    if not 200 <= itd_lf <= 550:
+        print("  !! front stage ITD out of range")
+        ok = False
     e_dir = np.sum(ir[0:4] ** 2)
     e_sp = np.sum(ir[4:8] ** 2)
     print(f"  direct-to-space energy ratio {10 * np.log10(e_dir / e_sp):+.1f} dB")
@@ -201,6 +210,19 @@ def main():
         print("  !! head-turn direction is wrong")
         ok = False
 
+    return ok
+
+
+def main():
+    with open(os.path.join(PROF, "manifest.json"), encoding="utf-8") as fh:
+        man = json.load(fh)
+    hrtfs = man.get("hrtfs") or [dict(id="default", label="", files=man["files"], loudness=man["loudness"])]
+    ok = True
+    for h in hrtfs:
+        print(f"\n################ HRTF: {h['id']} {h.get('label', '')} ################")
+        res = check(dict(man, files=h["files"], loudness=h["loudness"]))
+        print(f"  -> {h['id']}: {'PASS' if res else 'FAIL'}")
+        ok &= res
     print("\nRESULT:", "PASS" if ok else "FAIL")
     sys.exit(0 if ok else 1)
 

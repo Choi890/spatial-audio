@@ -8,8 +8,8 @@ song with these pre-made responses - the music itself is never analysed.
 Signal model (all linear & time-invariant, so it folds into 4 IRs/component):
 
     stereo in (L, R)
-      -> virtual front pair at +-30..35 deg  (structural HRTF: ITD, head shadow,
-                                             pinna echoes, torso reflection)
+      -> virtual front pair at +-32 deg      (measured HRTF, onset-aligned
+                                             interpolation; several heads offered)
       -> image-source early reflections of that pair in a shoebox room
       -> static upmix to side / rear / height "envelopment" speakers
          (L - kR matrix, delayed, velvet-noise decorrelated)
@@ -149,57 +149,166 @@ def hrtf_model(vec, f, ear):
     return hs * (hp + torso) * 10 ** (db / 20) * np.exp(-1j * w * tau)
 
 
-# ---- measured HRTF: MIT KEMAR (Gardner & Martin, 1994), compact set --------
-KEMAR_DIR = os.path.join(ROOT, "tools", "hrtf", "kemar_compact")
-_kemar_cache = {}
+# ---- measured HRTFs ---------------------------------------------------------
+# Several measured heads are offered, because the best HRTF differs from
+# listener to listener (pinna shape). Each one gets its own complete set of
+# responses, neutrality EQ and loudness data; nothing else differs.
+HRTF_DIR = os.path.join(ROOT, "tools", "hrtf")
+HRTFS = [
+    dict(id="kemar", label="KEMAR", note="MIT KEMAR dummy head (default)", src="mit"),
+    dict(id="ku100", label="KU100", note="Neumann KU100 dummy head, SADIE II", src="sadie-ku100.hrir"),
+    dict(id="h003", label="Listener A", note="human subject 003, SADIE II", src="sadie-human-003.hrir", sym=True),
+    dict(id="h009", label="Listener B", note="human subject 009, SADIE II", src="sadie-human-009.hrir", sym=True),
+]
+ACTIVE = {"id": "kemar"}          # HRTF used by hrtf(); set per build
+PRE = 16                          # samples kept before the onset of an aligned HRIR
 
 
-def _kemar_table(fs):
-    """{elev: (az_array, hrirs[n_az, 2, taps])} resampled to fs, ch0 = left ear."""
-    if fs in _kemar_cache:
-        return _kemar_cache[fs]
-    from scipy.io import wavfile
-    from scipy.signal import resample_poly
+def _resample(h, src_fs, fs):
+    if src_fs == fs:
+        return h
     from fractions import Fraction
-    table = {}
-    for d in os.listdir(KEMAR_DIR):
-        el = int(d[4:])
-        azs, irs = [], []
-        for fn in sorted(os.listdir(os.path.join(KEMAR_DIR, d))):
-            az = int(fn.split("e")[1][:3])
-            r, h = wavfile.read(os.path.join(KEMAR_DIR, d, fn))
-            h = h.astype(float) / 32768.0
-            if fs != r:
-                q = Fraction(fs, r).limit_denominator(1000)
-                h = resample_poly(h, q.numerator, q.denominator, axis=0)
-            azs.append(az)
-            irs.append(h.T)
-        order = np.argsort(azs)
-        table[el] = (np.array(azs)[order], np.array(irs)[order])
-    _kemar_cache[fs] = table
-    return table
+    from scipy.signal import resample_poly
+    q = Fraction(fs, src_fs).limit_denominator(1000)
+    return resample_poly(h, q.numerator, q.denominator, axis=-1)
+
+
+def _load_mit(fs):
+    """MIT KEMAR compact set (Gardner & Martin, 1994): right hemisphere,
+    mirrored to the left. Returns az (+ = left), el, ir[n, 2, taps]."""
+    from scipy.io import wavfile
+    d0 = os.path.join(HRTF_DIR, "kemar_compact")
+    az, el, ir = [], [], []
+    for d in os.listdir(d0):
+        e = int(d[4:])
+        for fn in sorted(os.listdir(os.path.join(d0, d))):
+            a = int(fn.split("e")[1][:3])          # clockwise, + = right
+            r, h = wavfile.read(os.path.join(d0, d, fn))
+            h = _resample(h.astype(float).T / 32768.0, r, fs)   # ch0: left ear
+            az.append(-a); el.append(e); ir.append(h)
+            if 0 < a < 180:                        # mirror image on the left
+                az.append(a); el.append(e); ir.append(h[::-1])
+    return np.array(az, float), np.array(el, float), np.array(ir)
+
+
+def _load_sadie(fn, fs):
+    """SADIE II (University of York, Apache-2.0), diffuse-field compensated,
+    compact float32 container: positions are (az + = right, el, r)."""
+    with open(os.path.join(HRTF_DIR, "sadie", fn), "rb") as fh:
+        raw = fh.read()
+    magic, count, ch, taps, sr = struct.unpack_from("<8sIIII", raw, 0)
+    assert magic == b"SAHRTF1\0" and ch == 2, fn
+    off = struct.calcsize("<8sIIII")
+    pos = np.frombuffer(raw, "<f4", count * 3, off).reshape(count, 3).astype(float)
+    ir = np.frombuffer(raw, "<f4", count * 2 * taps, off + count * 12).reshape(count, 2, taps)
+    return -pos[:, 0], pos[:, 1], _resample(ir.astype(float), sr, fs)
+
+
+class HrtfSet:
+    """Onset-aligned interpolation of a measured HRIR set.
+
+    HRIRs are aligned on their onset, mixed with bilinear weights in
+    (elevation ring, azimuth), and the interpolated onset is re-applied as a
+    fractional delay. At a measured direction the measured HRIR is returned
+    (up to a constant PRE-sample shift); in between, ITD and spectrum move
+    smoothly, so a 5 deg head-tracking grid never jumps between neighbours.
+    """
+
+    def __init__(self, az, el, ir, fs, symmetric=False):
+        self.fs = fs
+        self.symmetric = symmetric
+        az = (az + 180.0) % 360.0 - 180.0
+        n, _, taps = ir.shape
+        self.onset = np.zeros((n, 2))
+        self.al = np.zeros((n, 2, taps + PRE))
+        for k in range(n):
+            for e in (0, 1):
+                h = ir[k, e]
+                o = int(np.argmax(np.abs(h) > 0.2 * np.max(np.abs(h))))
+                lo = max(o - PRE, 0)
+                seg = h[lo:]
+                self.al[k, e, PRE - (o - lo):PRE - (o - lo) + len(seg)] = seg
+                self.onset[k, e] = o
+        rings = {}
+        for k in range(n):
+            rings.setdefault(round(el[k]), []).append(k)
+        # usable rings: full circles that are not a sparse extra ring next to
+        # a dense one (it would make the azimuth interpolation coarse), plus poles
+        self.rings = []
+        for e in sorted(rings):
+            ks = rings[e]
+            dense = max(len(v) for e2, v in rings.items() if abs(e2 - e) <= 12)
+            if (len(ks) >= 8 and len(ks) >= dense / 4) or abs(e) >= 85:
+                ks = sorted(ks, key=lambda k: az[k])
+                self.rings.append((float(e), np.array([az[k] for k in ks]), np.array(ks)))
+        self.ring_el = np.array([r[0] for r in self.rings])
+
+    def _ring_weights(self, ring, a):
+        _, azs, ks = ring
+        if len(ks) == 1:
+            return [(ks[0], 1.0)]
+        j = np.searchsorted(azs, a)                # azs[j-1] <= a < azs[j], with wrap
+        a0, a1 = azs[j - 1], azs[j % len(azs)]
+        span = (a1 - a0) % 360.0 or 360.0
+        w = ((a - a0) % 360.0) / span
+        return [(ks[j - 1], 1.0 - w), (ks[j % len(ks)], w)]
+
+    def weights(self, az, el):
+        az = (az + 180.0) % 360.0 - 180.0
+        re = self.ring_el
+        if el <= re[0]:
+            return self._ring_weights(self.rings[0], az)
+        if el >= re[-1]:
+            return self._ring_weights(self.rings[-1], az)
+        i = int(np.searchsorted(re, el))
+        we = (el - re[i - 1]) / (re[i] - re[i - 1])
+        return ([(k, w * (1 - we)) for k, w in self._ring_weights(self.rings[i - 1], az)]
+                + [(k, w * we) for k, w in self._ring_weights(self.rings[i], az)])
+
+    def _mix(self, az, el, ear):
+        h = np.zeros(self.al.shape[2])
+        tau = 0.0
+        for k, w in self.weights(az, el):
+            if w > 0:
+                h += w * self.al[k, ear]
+                tau += w * self.onset[k, ear]
+        return h, tau
+
+    def spectrum(self, az, el, ear, f):
+        n = 2 * (len(f) - 1)
+        h, tau = self._mix(az, el, ear)
+        if self.symmetric:
+            # average with the mirrored direction heard by the other ear:
+            # removes measurement asymmetry (head not centred in the rig),
+            # which the M/S neutrality EQ would otherwise magnify at low
+            # frequencies, while keeping this listener's ear shape
+            hm, tm = self._mix(-az, el, 1 - ear)
+            h, tau = 0.5 * (h + hm), 0.5 * (tau + tm)
+        return np.fft.rfft(h, n) * np.exp(-2j * np.pi * f * tau / self.fs)
+
+
+_sets = {}
+
+
+def hrtf_set(hid, fs):
+    key = (hid, fs)
+    if key not in _sets:
+        spec = next(h for h in HRTFS if h["id"] == hid)
+        az, el, ir = _load_mit(fs) if spec["src"] == "mit" else _load_sadie(spec["src"], fs)
+        _sets[key] = HrtfSet(az, el, ir, fs, spec.get("sym", False))
+    return _sets[key]
 
 
 def hrtf(vec, f, ear):
-    """Measured KEMAR HRTF (nearest direction) for one ear on the rfft grid f.
-    Falls back to the structural model if the data set is missing."""
-    if not os.path.isdir(KEMAR_DIR):
+    """Measured HRTF of the active set for one ear on the rfft grid f
+    (ear 0 = left). Falls back to the structural model if data are missing."""
+    if not os.path.isdir(HRTF_DIR):
         return hrtf_model(vec, f, ear)
-    n = 2 * (len(f) - 1)
     fs = int(round(2 * f[-1]))
     vec = vec / np.linalg.norm(vec)
     az = np.degrees(np.arctan2(vec[1], vec[0]))          # + = left
     el = np.degrees(np.arcsin(np.clip(vec[2], -1, 1)))
-    table = _kemar_table(fs)
-    els = np.array(sorted(table))
-    e = int(els[np.argmin(np.abs(els - el))])
-    azs, irs = table[e]
-    k_az = -az                                           # KEMAR: clockwise, + = right
-    mirror = k_az < 0
-    a = abs(k_az)
-    i = int(np.argmin(np.abs(azs - a)))
-    h = irs[i][(1 - ear) if mirror else ear]
-    return np.fft.rfft(h, n)
+    return hrtf_set(ACTIVE["id"], fs).spectrum(az, el, ear, f)
 
 
 def velvet(f, rng, length_s=0.006, density=2200):
@@ -522,22 +631,29 @@ def main():
             os.remove(os.path.join(OUT, old))
     p = PROFILE
     manifest = dict(
-        version=3, id=p["id"], yaws=YAWS,
+        version=4, id=p["id"], yaws=YAWS,
         near_channels="per yaw: direct.LL, direct.LR, direct.RL, direct.RR, early.LL, early.LR, early.RL, early.RR",
         tail_channels="tail.LL, tail.LR, tail.RL, tail.RR",
         room=list(p["room"]), listener=list(p["listener"]), rt60_1k=p["rt60"][4],
-        files={}, loudness={})
-    for fs in RATES:
-        near, tail, layout, loud, length, trunc_db = build(p, fs)
-        fn_n, fn_t = f"{p['id']}_near_{fs}.wav", f"{p['id']}_tail_{fs}.wav"
-        write_wav_f32(os.path.join(OUT, fn_n), near, fs)
-        write_wav_f32(os.path.join(OUT, fn_t), tail, fs)
-        manifest["files"][str(fs)] = dict(near=fn_n, tail=fn_t)
-        manifest["loudness"][str(fs)] = loud
-        manifest["layout"] = layout
-        manifest["length_s"] = round(length / fs, 3)
-        print(f"{fs}: near {near.shape} tail {tail.shape}  truncation loss {trunc_db:.0f} dB"
-              f"  loud(1.0) {loud['1.00']:.3f}")
+        default_hrtf=HRTFS[0]["id"], hrtfs=[])
+    for h in HRTFS:
+        ACTIVE["id"] = h["id"]
+        entry = dict(id=h["id"], label=h["label"], note=h["note"], files={}, loudness={})
+        for fs in RATES:
+            near, tail, layout, loud, length, trunc_db = build(p, fs)
+            fn_n, fn_t = f"{p['id']}-{h['id']}_near_{fs}.wav", f"{p['id']}-{h['id']}_tail_{fs}.wav"
+            write_wav_f32(os.path.join(OUT, fn_n), near, fs)
+            write_wav_f32(os.path.join(OUT, fn_t), tail, fs)
+            entry["files"][str(fs)] = dict(near=fn_n, tail=fn_t)
+            entry["loudness"][str(fs)] = loud
+            manifest["layout"] = layout
+            manifest["length_s"] = round(length / fs, 3)
+            print(f"{h['id']:6s} {fs}: near {near.shape} tail {tail.shape}"
+                  f"  truncation loss {trunc_db:.0f} dB  loud(1.0) {loud['1.00']:.3f}", flush=True)
+        manifest["hrtfs"].append(entry)
+    # the default set also at the top level (older readers, tests)
+    manifest["files"] = manifest["hrtfs"][0]["files"]
+    manifest["loudness"] = manifest["hrtfs"][0]["loudness"]
     with open(os.path.join(OUT, "manifest.json"), "w", encoding="utf-8") as fh:
         json.dump(manifest, fh, ensure_ascii=False, indent=2)
     print("manifest written")

@@ -4,6 +4,8 @@ import { HeadTracker } from './headtrack.js';
 const $ = (id) => document.getElementById(id);
 const audio = $('audio');
 const engine = new SpatialEngine(audio);
+const HRTF_KEY = 'spatial.hrtf';
+engine.hrtfId = localStorage.getItem(HRTF_KEY);
 
 const ui = {
   app: document.querySelector('.app'),
@@ -16,6 +18,7 @@ const ui = {
   amount: $('amount'), amountV: $('amount-v'),
   queue: $('queue'),
   track: $('track'), trackLabel: $('track-label'),
+  ears: $('ears'), hrtf: $('hrtf'),
 };
 
 const state = { tracks: [], index: -1, seeking: false, layout: null };
@@ -27,6 +30,7 @@ async function ensureEngine() {
   try {
     engineInfo = await engine.init();
     state.layout = engineInfo.layout;
+    buildHrtfPicker(engineInfo);
     ui.meta.textContent = `${(engineInfo.sampleRate / 1000).toFixed(1)} kHz · 32-bit float · 헤드폰 권장`;
   } catch (err) {
     console.error(err);
@@ -143,6 +147,49 @@ ui.seek.addEventListener('change', () => {
   state.seeking = false;
 });
 
+// ---------------------------------------------------------------- ears (HRTF)
+const HRTF_TEXT = { kemar: 'KEMAR', ku100: 'KU100', h003: '청취자 A', h009: '청취자 B' };
+const HRTF_TIP = {
+  kemar: 'MIT KEMAR 더미헤드 (기본)', ku100: 'Neumann KU100 더미헤드 (SADIE II)',
+  h003: '실제 사람 귀 측정 · SADIE II 003', h009: '실제 사람 귀 측정 · SADIE II 009',
+};
+function markHrtf(id) {
+  for (const b of ui.hrtf.children) {
+    const on = b.dataset.id === id;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-checked', String(on));
+  }
+}
+function buildHrtfPicker(info) {
+  if (!info.hrtfs || info.hrtfs.length < 2) return;
+  ui.hrtf.replaceChildren(...info.hrtfs.map((h) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.dataset.id = h.id;
+    b.setAttribute('role', 'radio');
+    b.textContent = HRTF_TEXT[h.id] || h.label;
+    b.title = HRTF_TIP[h.id] || h.note;
+    b.addEventListener('click', () => chooseHrtf(h.id, b));
+    return b;
+  }));
+  markHrtf(info.hrtf);
+  ui.ears.hidden = false;
+}
+async function chooseHrtf(id, button) {
+  markHrtf(id);
+  button.classList.add('busy');
+  try {
+    const info = await engine.setHrtf(id);
+    localStorage.setItem(HRTF_KEY, id);
+    if (info) markHrtf(info.hrtf);
+  } catch (err) {
+    console.error(err);
+    markHrtf(engine.set ? engine.set.id : null);
+  } finally {
+    button.classList.remove('busy');
+  }
+}
+
 // ---------------------------------------------------------------- spatial controls
 function setSpatial(on) {
   engine.setSpatial(on);
@@ -178,6 +225,7 @@ const tracker = new HeadTracker(
     ui.track.classList.toggle('on', on);
     ui.track.setAttribute('aria-pressed', String(on));
   },
+  () => engine.headDelay,
 );
 async function toggleTracking() {
   if (tracker.running) { tracker.stop(); return; }

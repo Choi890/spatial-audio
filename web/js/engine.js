@@ -22,7 +22,7 @@ import { parseWavF32 } from './wav.js';
 
 const SUPPORTED = [44100, 48000];
 const FADE = 0.025;      // s, click-free switching
-const YAW_TC = 0.015;    // s, smoothing of head-orientation cross-fades
+const YAW_TC = 0.008;    // s, smoothing of head-orientation cross-fades
 const SLOTS = 8;         // always-connected orientation slots (no re-wiring while playing)
 const SWAP_AFTER = 0.1;  // s a slot must be silent before its response is swapped
 
@@ -34,6 +34,7 @@ export class SpatialEngine {
     this.amount = 1.0;
     this.spatial = true;
     this.yaw = 0;
+    this.hrtfId = null;      // measured head (HRTF) to use; null = manifest default
     this.ready = null;
   }
 
@@ -43,29 +44,17 @@ export class SpatialEngine {
   }
 
   async #build() {
-    let ctx = new AudioContext({ latencyHint: 'playback' });
+    let ctx = new AudioContext({ latencyHint: 'interactive' });
     if (!SUPPORTED.includes(ctx.sampleRate)) {
       await ctx.close();
-      ctx = new AudioContext({ latencyHint: 'playback', sampleRate: 48000 });
+      ctx = new AudioContext({ latencyHint: 'interactive', sampleRate: 48000 });
     }
     this.ctx = ctx;
     const fs = ctx.sampleRate;
 
     this.manifest = await (await fetch('profiles/manifest.json', { cache: 'no-cache' })).json();
-    const files = this.manifest.files[String(fs)];
-    const [nearBuf, tailBuf] = await Promise.all(
-      [files.near, files.tail].map((f) => fetch(`profiles/${f}`).then((r) => r.arrayBuffer())));
-    const near = parseWavF32(nearBuf), tail = parseWavF32(tailBuf);
-    if (near.sampleRate !== fs || tail.sampleRate !== fs) throw new Error('profile sample-rate mismatch');
-
-    const conv = (earL, earR) => {
-      const b = new AudioBuffer({ numberOfChannels: 2, length: earL.length, sampleRate: fs });
-      b.copyToChannel(earL, 0);
-      b.copyToChannel(earR, 1);
-      const c = new ConvolverNode(ctx, { disableNormalization: true });
-      c.buffer = b;
-      return c;
-    };
+    this.yaws = this.manifest.yaws;
+    this.set = await this.#fetchSet(this.#entry(this.hrtfId));
 
     this.source = new MediaElementAudioSourceNode(ctx, { mediaElement: this.audio });
     this.input = new GainNode(ctx, { channelCount: 2, channelCountMode: 'explicit', channelInterpretation: 'speakers' });
@@ -81,19 +70,8 @@ export class SpatialEngine {
     this.input.connect(split);
     this.input.connect(this.dry);
 
-    // orientation-dependent part: responses for every pre-rendered yaw...
-    this.yaws = this.manifest.yaws;
-    const stereo = (l, r) => {
-      const b = new AudioBuffer({ numberOfChannels: 2, length: l.length, sampleRate: fs });
-      b.copyToChannel(l, 0);
-      b.copyToChannel(r, 1);
-      return b;
-    };
-    this.bufs = this.yaws.map((_, k) => {
-      const ch = near.channels.slice(k * 8, k * 8 + 8);
-      return [stereo(ch[0], ch[1]), stereo(ch[2], ch[3]), stereo(ch[4], ch[5]), stereo(ch[6], ch[7])];
-    });
-    // ...and a fixed pool of always-connected slots that play some of them
+    // orientation-dependent part: a fixed pool of always-connected slots,
+    // each playing the responses of one pre-rendered yaw
     this.slots = Array.from({ length: SLOTS }, () => {
       const gain = new GainNode(ctx, { gain: 0 });
       const gainE = new GainNode(ctx, { gain: 0 });
@@ -106,16 +84,13 @@ export class SpatialEngine {
       gainE.connect(this.space);
       return { gain, gainE, nodes, set: -1, target: 0, silentSince: 0, readyAt: 0 };
     });
-    this.nearLen = near.channels[0].length / fs;
     this.#update(this.yaw, true);
 
     // shared diffuse tail
-    const [t0, t1, t2, t3] = tail.channels;
-    const cTL = conv(t0, t1), cTR = conv(t2, t3);
-    split.connect(cTL, 0);
-    split.connect(cTR, 1);
-    cTL.connect(this.space);
-    cTR.connect(this.space);
+    this.tailNodes = this.set.tail.map((buffer) => new ConvolverNode(ctx, { disableNormalization: true, buffer }));
+    split.connect(this.tailNodes[0], 0);
+    split.connect(this.tailNodes[1], 1);
+    this.tailNodes.forEach((c) => c.connect(this.space));
 
     this.direct.connect(this.comp);
     this.space.connect(this.comp);
@@ -124,7 +99,84 @@ export class SpatialEngine {
     this.dry.connect(this.out);
     this.out.connect(ctx.destination);
 
-    return { sampleRate: fs, layout: this.manifest.layout, yaws: this.yaws };
+    return this.#info();
+  }
+
+  #info() {
+    return {
+      sampleRate: this.ctx.sampleRate, layout: this.manifest.layout, yaws: this.yaws,
+      hrtfs: this.hrtfs, hrtf: this.set.id,
+    };
+  }
+
+  /** Measured heads on offer: [{ id, label, note }]. */
+  get hrtfs() {
+    const list = this.manifest.hrtfs || [{ id: 'default', label: 'KEMAR', note: '' }];
+    return list.map(({ id, label, note }) => ({ id, label, note }));
+  }
+
+  #entry(id) {
+    const list = this.manifest.hrtfs;
+    if (!list) return { id: 'default', files: this.manifest.files, loudness: this.manifest.loudness };
+    return list.find((h) => h.id === id) || list.find((h) => h.id === this.manifest.default_hrtf) || list[0];
+  }
+
+  // download and unpack one HRTF's responses (as AudioBuffers)
+  async #fetchSet(entry) {
+    const fs = this.ctx.sampleRate;
+    const files = entry.files[String(fs)];
+    const [nearBuf, tailBuf] = await Promise.all(
+      [files.near, files.tail].map((f) => fetch(`profiles/${f}`).then((r) => {
+        if (!r.ok) throw new Error(`profile ${f}: ${r.status}`);
+        return r.arrayBuffer();
+      })));
+    const near = parseWavF32(nearBuf), tail = parseWavF32(tailBuf);
+    if (near.sampleRate !== fs || tail.sampleRate !== fs) throw new Error('profile sample-rate mismatch');
+    const stereo = (l, r) => {
+      const b = new AudioBuffer({ numberOfChannels: 2, length: l.length, sampleRate: fs });
+      b.copyToChannel(l, 0);
+      b.copyToChannel(r, 1);
+      return b;
+    };
+    const bufs = this.yaws.map((_, k) => {
+      const ch = near.channels.slice(k * 8, k * 8 + 8);
+      return [stereo(ch[0], ch[1]), stereo(ch[2], ch[3]), stereo(ch[4], ch[5]), stereo(ch[6], ch[7])];
+    });
+    const [t0, t1, t2, t3] = tail.channels;
+    return {
+      id: entry.id, loudness: entry.loudness, bufs,
+      tail: [stereo(t0, t1), stereo(t2, t3)], nearLen: near.channels[0].length / fs,
+    };
+  }
+
+  /**
+   * Switch to another measured head. While playing, the output crosses over to
+   * the original for a moment so the swap is never heard as a gap or a click.
+   */
+  async setHrtf(id) {
+    this.hrtfId = id;
+    if (!this.slots) return null;                     // applied when the engine is built
+    const entry = this.#entry(id);
+    if (entry.id === this.set.id) return this.#info();
+    const set = await this.#fetchSet(entry);
+    if (this.hrtfId !== id) return this.#info();      // superseded meanwhile
+    const live = this.ctx.state === 'running' && !this.audio.paused && this.spatial;
+    const wait = (s) => new Promise((r) => setTimeout(r, s * 1000));
+    if (live) {
+      const t = this.ctx.currentTime;
+      this.wet.gain.setTargetAtTime(0, t, FADE);
+      this.dry.gain.setTargetAtTime(1, t, FADE);
+      await wait(FADE * 6);
+    }
+    this.set = set;
+    for (const s of this.slots) if (s.set >= 0) this.#load(s, s.set, 0, true);
+    this.set.tail.forEach((b, j) => { this.tailNodes[j].buffer = b; });
+    this.comp.gain.setTargetAtTime(this.#compFor(this.amount), this.ctx.currentTime, FADE);
+    if (live) {
+      await wait(this.set.nearLen + 0.05);            // let the new responses fill with signal
+      this.setSpatial(this.spatial);
+    }
+    return this.#info();
   }
 
   // index of the lower grid orientation of the pair that brackets `yaw`
@@ -138,10 +190,10 @@ export class SpatialEngine {
 
   #load(slot, set, now, initial) {
     slot.set = set;
-    this.bufs[set].forEach((b, j) => { slot.nodes[j].buffer = b; });
+    this.set.bufs[set].forEach((b, j) => { slot.nodes[j].buffer = b; });
     // a freshly loaded convolver has no input history; it may only be heard
     // once a full response length of signal has passed through it
-    slot.readyAt = initial ? 0 : now + this.nearLen + 0.02;
+    slot.readyAt = initial ? 0 : now + this.set.nearLen + 0.02;
   }
 
   // Keep the orientations around the head in the slots, then set the gains.
@@ -205,7 +257,7 @@ export class SpatialEngine {
 
   // static loudness match from the manifest table (energy vs. amount)
   #compFor(a) {
-    const table = this.manifest.loudness[String(this.ctx.sampleRate)];
+    const table = this.set.loudness[String(this.ctx.sampleRate)];
     const keys = Object.keys(table).map(Number).sort((x, y) => x - y);
     const x = Math.min(Math.max(a, keys[0]), keys[keys.length - 1]);
     let i = 0;
@@ -235,6 +287,12 @@ export class SpatialEngine {
     const t = this.ctx.currentTime;
     this.wet.gain.setTargetAtTime(on ? 1 : 0, t, FADE);
     this.dry.gain.setTargetAtTime(on ? 0 : 1, t, FADE);
+  }
+
+  /** Seconds from a head-orientation update to hearing it (output buffer + cross-fade). */
+  get headDelay() {
+    if (!this.ctx) return 0;
+    return (this.ctx.baseLatency || 0) + (this.ctx.outputLatency || 0) + YAW_TC;
   }
 
   /** Head orientation in degrees, + = turned left. The stage stays fixed in the room. */
