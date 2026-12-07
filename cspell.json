@@ -1,7 +1,14 @@
 {
   "version": "0.2",
   "language": "en,en-GB",
-  "ignorePaths": ["web/vendor/**", "web/profiles/**", "tools/hrtf/**", "*.wav", "*.hrir", ".mypy_cache/**"],
+  "ignorePaths": [
+    "web/vendor/**",
+    "web/profiles/**",
+    "tools/hrtf/**",
+    "*.wav",
+    "*.hrir",
+    ".mypy_cache/**"
+  ],
   "words": [
     "ALAC",
     "analysed",
@@ -23,6 +30,7 @@
     "Duda",
     "fftconvolve",
     "frombuffer",
+    "gapless",
     "gmin",
     "headtrack",
     "HHIIHH",
@@ -49,6 +57,8 @@
     "Neumann",
     "numpy",
     "onaudioprocess",
+    "prestart",
+    "prestarted",
     "rfft",
     "rfftfreq",
     "SADIE",
@@ -58,6 +68,7 @@
     "sosfilt",
     "sosfiltfilt",
     "tobytes",
+    "unspliced",
     "upmix",
     "virtualisation",
     "wavfile",

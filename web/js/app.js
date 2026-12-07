@@ -2,10 +2,23 @@ import { SpatialEngine } from './engine.js';
 import { HeadTracker } from './headtrack.js';
 
 const $ = (id) => document.getElementById(id);
-const audio = $('audio');
-const engine = new SpatialEngine(audio);
-const HRTF_KEY = 'spatial.hrtf';
-engine.hrtfId = localStorage.getItem(HRTF_KEY);
+// two players take turns: the one playing, and the next track preloaded in
+// the other, so one track runs into the next without a gap
+const players = [$('audio'), $('audio2')];
+let audio = players[0];
+const spare = () => (audio === players[0] ? players[1] : players[0]);
+const engine = new SpatialEngine(players);
+
+// remembered settings, restored before the engine is built
+const KEY = { hrtf: 'spatial.hrtf', amount: 'spatial.amount', mode: 'spatial.mode' };
+const saved = {
+  amount: Number(localStorage.getItem(KEY.amount) ?? 100),
+  spatial: localStorage.getItem(KEY.mode) !== 'original',
+};
+if (!(saved.amount >= 0 && saved.amount <= 150)) saved.amount = 100;
+engine.hrtfId = localStorage.getItem(KEY.hrtf);
+engine.amount = saved.amount / 100;
+engine.spatial = saved.spatial;
 
 const ui = {
   app: document.querySelector('.app'),
@@ -21,7 +34,7 @@ const ui = {
   ears: $('ears'), hrtf: $('hrtf'),
 };
 
-const state = { tracks: [], index: -1, seeking: false, layout: null };
+const state = { tracks: [], index: -1, next: -1, seeking: false, layout: null };   // next: track in spare()
 
 // ---------------------------------------------------------------- engine
 let engineInfo = null;
@@ -59,28 +72,132 @@ function addFiles(list) {
   for (const f of files) state.tracks.push({ file: f, url: null, ...parseName(f) });
   renderQueue();
   if (state.index < 0 || audio.paused) load(first, true);
+  else { ui.next.disabled = false; preloadNext(); }
+}
+
+const urlOf = (i) => { const t = state.tracks[i]; return (t.url = t.url || URL.createObjectURL(t.file)); };
+// free the files no player holds any more
+function releaseUrls() {
+  state.tracks.forEach((t, i) => {
+    if (t.url && i !== state.index && i !== state.next) { URL.revokeObjectURL(t.url); t.url = null; }
+  });
+}
+// load the following track into the idle player, ready to take over
+function preloadNext() {
+  const i = state.index + 1, el = spare();
+  if (handing) return;                       // the spare still fades out; done when it is free
+  if (i < state.tracks.length && state.next !== i) {
+    state.next = i;
+    el.src = urlOf(i);
+    el.load();
+  } else if (i >= state.tracks.length && state.next >= 0) {
+    state.next = -1;
+    el.removeAttribute('src');
+    el.load();
+  }
+  releaseUrls();
 }
 
 async function load(i, autoplay) {
   if (i < 0 || i >= state.tracks.length) return;
+  handoverSeq++;                             // a pending gapless change is off
   await engine.fadeOut();                    // no click when a playing track is cut
-  const prev = state.tracks[state.index];
-  if (prev && prev.url && state.index !== i) { URL.revokeObjectURL(prev.url); prev.url = null; }
+  if (i === state.next && !spare().error) {  // already loaded in the spare player
+    audio.pause();
+    audio = spare();
+    audio.pause();
+    if (audio.currentTime) audio.currentTime = 0;   // it may have been started for a gapless change
+    state.next = -1;
+  } else {
+    audio.src = urlOf(i);
+  }
+  engine.setMedia(audio);
   state.index = i;
-  const t = state.tracks[i];
-  t.url = t.url || URL.createObjectURL(t.file);
-  audio.src = t.url;
+  showTrack();
+  preloadNext();
+  if (autoplay) play();
+}
+
+function showTrack() {
+  const i = state.index, t = state.tracks[i];
   ui.title.textContent = t.title;
   ui.subtitle.textContent = t.artist || t.file.name;
   document.title = `${t.title} · Spatial`;
   [ui.play, ui.seek].forEach((el) => (el.disabled = false));
   ui.prev.disabled = i === 0;
   ui.next.disabled = i === state.tracks.length - 1;
+  ui.dur.textContent = fmt(audio.duration);
   renderQueue();
   if ('mediaSession' in navigator) {
     navigator.mediaSession.metadata = new MediaMetadata({ title: t.title, artist: t.artist || '', album: 'Spatial' });
   }
-  if (autoplay) play();
+}
+
+// ---------------------------------------------------------------- gapless track change
+// Shortly before a track ends, the next one starts silently in the spare
+// player. Right at the end: if the music is still sounding, it runs on into
+// the next track with a short cross-fade (a live album, an opera); if the
+// track has gone quiet, the next one is rewound and starts at full level the
+// moment this one ends, so its first note stays intact.
+const XFADE = 0.015;                         // s
+const QUIET = 10 ** (-50 / 20);              // peak below -50 dBFS counts as silence
+let handoverSeq = 0, handing = false, armed = false;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function becomeNext() {
+  audio = spare();
+  state.index = state.next;
+  state.next = -1;
+  showTrack();
+}
+function nextReady() {
+  const el = spare();
+  return state.next === state.index + 1 && !el.error && el.readyState >= 3;
+}
+// called often while playing; arms a precise timer for the last stretch
+function watchEnd() {
+  if (armed || handing || audio.paused || !audio.duration || !nextReady()) return;
+  if (audio.duration - audio.currentTime > 1.0) return;
+  armed = true;
+  nearEnd(audio, handoverSeq).finally(() => { armed = false; });
+}
+async function nearEnd(el, seq) {
+  const live = () => el === audio && seq === handoverSeq && !el.paused && !el.seeking;
+  const rest = () => el.duration - el.currentTime;
+  while (live() && rest() > engine.prestartLead) await sleep(Math.max(1, (rest() - engine.prestartLead) * 500));
+  if (!live() || !nextReady()) return;
+  const next = spare();
+  handing = true;
+  try {
+    const ready = engine.prestart(next);
+    const DEC = engine.crossfadeLead(XFADE);
+    while (live() && rest() > DEC) await sleep(Math.min(5, (rest() - DEC) * 1000));
+    if (live() && engine.recentPeak() > QUIET) {          // the music runs on: cross-fade
+      becomeNext();
+      await engine.crossfade(next, XFADE, ready);
+    } else {                                              // quiet end (or stopped): rewind it
+      await ready.catch(() => {});
+      engine.cancelPrestart(next);
+      if (el === audio && el.ended && seq === handoverSeq) await handoverNow();
+    }
+  } catch (err) {
+    if (err && err.name !== 'AbortError') console.error(err);
+  } finally {
+    handing = false;
+  }
+  preloadNext();                             // the old player is free now
+}
+// start the next track at once at full level (this one ended in silence)
+async function handoverNow() {
+  const next = spare();
+  handoverSeq++;
+  becomeNext();
+  try {
+    await engine.handover(next);
+  } catch (err) {
+    if (err && err.name !== 'AbortError') console.error(err);
+  }
+  preloadNext();
 }
 
 function renderQueue() {
@@ -116,12 +233,14 @@ async function play() {
 }
 async function pause() {
   const op = ++transportOp;
+  handoverSeq++;
   await engine.fadeOut();
   if (op === transportOp) audio.pause();       // not if play was pressed meanwhile
 }
 // jump without a click: fade out, hold the output shut while the stream is
 // spliced, open again once the new position plays cleanly
 async function seekTo(t) {
+  handoverSeq++;
   if (audio.paused) { audio.currentTime = t; return; }
   await engine.fadeOut();
   await engine.hold();
@@ -133,12 +252,17 @@ const toggle = () => (audio.paused ? play() : pause());
 ui.play.addEventListener('click', toggle);
 ui.prev.addEventListener('click', () => (audio.currentTime > 3 ? seekTo(0) : load(state.index - 1, true)));
 ui.next.addEventListener('click', () => load(state.index + 1, true));
-audio.addEventListener('play', () => ui.app.classList.add('playing'));
-audio.addEventListener('pause', () => ui.app.classList.remove('playing'));
-audio.addEventListener('ended', () => {
-  if (state.index < state.tracks.length - 1) load(state.index + 1, true);
+// both players report here; only the one playing counts
+const on = (type, fn) => players.forEach((el) => el.addEventListener(type, (e) => { if (el === audio) fn(e); }));
+on('play', () => ui.app.classList.add('playing'));
+on('pause', () => { if (!audio.ended) ui.app.classList.remove('playing'); });
+on('ended', () => {
+  if (state.index >= state.tracks.length - 1) { ui.app.classList.remove('playing'); return; }
+  if (handing) return;                       // nearEnd() takes care of it
+  if (nextReady()) handoverNow();            // ended in silence: next one at once
+  else load(state.index + 1, true);
 });
-audio.addEventListener('error', () => {
+on('error', () => {
   if (state.index < 0) return;
   ui.subtitle.textContent = '이 형식은 브라우저에서 재생할 수 없습니다';
 });
@@ -151,8 +275,9 @@ const fmt = (s) => {
 };
 const setFill = (el) => el.style.setProperty('--p', `${((el.value - el.min) / (el.max - el.min)) * 100}%`);
 
-audio.addEventListener('loadedmetadata', () => { ui.dur.textContent = fmt(audio.duration); });
-audio.addEventListener('timeupdate', () => {
+on('loadedmetadata', () => { ui.dur.textContent = fmt(audio.duration); });
+on('timeupdate', () => {
+  watchEnd();
   if (state.seeking || !audio.duration) return;
   ui.seek.value = Math.round((audio.currentTime / audio.duration) * 1000);
   setFill(ui.seek);
@@ -201,7 +326,7 @@ async function chooseHrtf(id, button) {
   button.classList.add('busy');
   try {
     const info = await engine.setHrtf(id);
-    localStorage.setItem(HRTF_KEY, id);
+    localStorage.setItem(KEY.hrtf, id);
     if (info) markHrtf(info.hrtf);
   } catch (err) {
     console.error(err);
@@ -220,18 +345,20 @@ function setSpatial(on) {
   ui.mOriginal.setAttribute('aria-pressed', String(!on));
   ui.controls.classList.toggle('bypass', !on);
   field.target = on ? 1 : 0;
+  localStorage.setItem(KEY.mode, on ? 'spatial' : 'original');
 }
 ui.mSpatial.addEventListener('click', () => setSpatial(true));
 ui.mOriginal.addEventListener('click', () => setSpatial(false));
 
-ui.amount.addEventListener('input', () => {
-  const v = Number(ui.amount.value);
+function setAmount(v) {
+  ui.amount.value = String(v);
   ui.amountV.textContent = String(v);
   setFill(ui.amount);
   engine.setAmount(v / 100);
   field.amount = v / 100;
-});
-setFill(ui.amount);
+}
+ui.amount.addEventListener('input', () => setAmount(Number(ui.amount.value)));
+ui.amount.addEventListener('change', () => localStorage.setItem(KEY.amount, ui.amount.value));
 
 // ---------------------------------------------------------------- head tracking
 const TRACK_TEXT = {
@@ -374,3 +501,8 @@ function draw(now) {
   requestAnimationFrame(draw);
 }
 requestAnimationFrame(draw);
+
+// ---------------------------------------------------------------- restore settings
+setAmount(saved.amount);
+setSpatial(saved.spatial);
+field.mix = field.target;                    // no fade-in animation on start

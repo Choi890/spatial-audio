@@ -37,11 +37,20 @@ const IDLE_AFTER = 1.0;  // s without head movement before unused slots sleep
 const LOOKAHEAD = 0.0015;  // s, peak guard lookahead (also applied to the original)
 const CEILING = 10 ** (-1 / 20);   // peak guard ceiling, -1 dBFS
 const RELEASE = 20;      // dB/s, peak guard recovery (back to exactly 0 dB, i.e. off)
+const HANDOVER_SETTLE = 0.03;   // s a gapless start stays silent after its media clock moves
+const END_MARGIN = 0.06;  // s, a cross-fade ends this long before the media clock says the track ends
+                          // (the element's last audio reaches the graph a little early)
 const SWAP_AFTER = 0.1;  // s a slot must be silent before its response is swapped
 
 export class SpatialEngine {
-  constructor(audioEl) {
-    this.audio = audioEl;
+  /**
+   * @param {HTMLMediaElement|HTMLMediaElement[]} media one element, or several
+   *   that take turns (the next track is preloaded in the idle one, so tracks
+   *   follow each other without a gap). setMedia() picks the one playing.
+   */
+  constructor(media) {
+    this.media = Array.isArray(media) ? media : [media];
+    this.audio = this.media[0];
     this.ctx = null;
     this.manifest = null;
     this.amount = 1.0;
@@ -50,10 +59,123 @@ export class SpatialEngine {
     this.hrtfId = null;      // measured head (HRTF) to use; null = manifest default
     this.ready = null;
     this.pausedAt = -Infinity;  // context time the music last stopped
-    audioEl.addEventListener('pause', () => { if (this.ctx) this.pausedAt = this.ctx.currentTime; });
-    audioEl.addEventListener('play', () => { this.pausedAt = Infinity; });
-    // safety net: whatever started playback, never stay muted after a fade-out
-    audioEl.addEventListener('playing', () => { if (this.out && this.out.gain.value < 1 && !this.holding) this.fadeIn(); });
+    this.startDelay = 0.13;  // s from play() to clean audio at a gapless track change (learnt)
+    for (const el of this.media) {
+      el.addEventListener('pause', () => { if (el === this.audio && this.ctx) this.pausedAt = this.ctx.currentTime; });
+      el.addEventListener('play', () => { if (el === this.audio) this.pausedAt = Infinity; });
+      // safety net: whatever started playback, never stay muted after a fade-out
+      el.addEventListener('playing', () => {
+        if (el === this.audio && this.out && this.out.gain.value < 1 && !this.holding) this.fadeIn();
+      });
+    }
+  }
+
+  /** Make `el` (one of the elements given to the constructor) the one that plays, at full level. */
+  setMedia(el) {
+    const k = this.media.indexOf(el);
+    if (k < 0) throw new Error('unknown media element');
+    this.audio = el;
+    if (this.mediaGains) {
+      const g = this.mediaGains[k].gain;
+      g.cancelScheduledValues(0);
+      g.value = 1;
+    }
+  }
+
+  /** Peak level of the last ~20 ms the playing element delivered (0 before the graph is built). */
+  recentPeak() {
+    if (!this.taps) return 0;
+    const tap = this.taps[this.media.indexOf(this.audio)];
+    const buf = new Float32Array(tap.fftSize);
+    tap.getFloatTimeDomainData(buf);
+    let p = 0;
+    for (const v of buf) p = Math.max(p, Math.abs(v));
+    return p;
+  }
+
+  /** s from a media clock that moves to clean, unspliced audio (see open()). */
+  #settle() {
+    return 3 * ((this.ctx && this.ctx.baseLatency) || 0.01) + 0.03;
+  }
+
+  // ---- gapless track change -------------------------------------------
+  // A media element does not start cleanly (see open()), so the next track is
+  // started silently a little before the current one ends (prestart). At the
+  // very end the app looks at the music: if it runs on into the next track
+  // (a live album, an opera), the two cross-fade, timed to end exactly where
+  // the current track ends (crossfade). The price is the first ~0.1-0.2 s of
+  // the next track, which pass silently under the end of this one. If the
+  // track ends in silence, the next one is rewound (cancelPrestart) and,
+  // once this one has ended, started at full level (handover), first note
+  // intact.
+
+  /** s before a track's end to call prestart(): learnt, ~0.1-0.2 s, more on a busy machine. */
+  get prestartLead() {
+    return this.startDelay * 1.25 + 0.03;
+  }
+
+  /** s before a track's end to decide and call crossfade(next, dur). */
+  crossfadeLead(dur) {
+    return dur + END_MARGIN + 0.01;
+  }
+
+  #gainOf(el) {
+    return this.mediaGains[this.media.indexOf(el)].gain;
+  }
+
+  /** Start `next` silently; resolves once its audio runs cleanly. */
+  async prestart(next) {
+    const g = this.#gainOf(next);
+    g.cancelScheduledValues(0);
+    g.value = 0;
+    const t0 = performance.now();
+    await next.play();
+    while (!next.paused && next.currentTime < 0.005 && performance.now() - t0 < 500) {
+      await new Promise((r) => setTimeout(r, 2));
+    }
+    // its first callbacks still arrive spliced: stay silent through them
+    await new Promise((r) => setTimeout(r, HANDOVER_SETTLE * 1000));
+    this.startDelay = 0.5 * this.startDelay + 0.5 * Math.min(0.5, (performance.now() - t0) / 1000);
+  }
+
+  /** Undo prestart(): stop `next` and rewind it, still silent. */
+  cancelPrestart(next) {
+    next.pause();
+    next.currentTime = 0;
+  }
+
+  /**
+   * Cross-fade from the playing element to `next` (prestarted; `ready` is the
+   * promise prestart returned) over `dur` s, ending where the current track
+   * ends. If `next` is late, the old one still fades out by its end and the
+   * new one comes in when ready: a short hole, never a click. Resolves once
+   * the old element is paused and free for reuse.
+   */
+  async crossfade(next, dur, ready) {
+    const prev = this.audio, ctx = this.ctx;
+    const gp = this.#gainOf(prev), gn = this.#gainOf(next);
+    const endAt = ctx.currentTime + Math.max(0, prev.duration - prev.currentTime);
+    const end = Math.max(ctx.currentTime + 0.002, endAt - END_MARGIN);
+    const start = Math.max(ctx.currentTime, end - dur);
+    gp.cancelScheduledValues(0);
+    gp.setValueAtTime(1, start);
+    gp.linearRampToValueAtTime(0, end);
+    this.audio = next;
+    await ready;
+    const s = Math.max(ctx.currentTime, start);
+    gn.cancelScheduledValues(0);
+    gn.setValueAtTime(0, s);
+    gn.linearRampToValueAtTime(1, s + dur);       // ends exactly on 1
+    await new Promise((r) => setTimeout(r, (Math.max(s + dur, end) - ctx.currentTime) * 1000 + 20));
+    prev.pause();
+    gp.cancelScheduledValues(0);
+    gp.value = 1;
+  }
+
+  /** Plain change to `next` at full level, for a track that ended in silence. */
+  handover(next) {
+    this.setMedia(next);
+    return next.play();
   }
 
   /**
@@ -129,7 +251,7 @@ export class SpatialEngine {
       poll();
     });
     if (this.audio.paused) return;          // paused meanwhile: the next play opens
-    const settle = 3 * (this.ctx.baseLatency || 0.01) + 0.03;
+    const settle = this.#settle();
     await new Promise((r) => setTimeout(r, settle * 1000));
     if (seq !== this.holdSeq || this.audio.paused) return;   // jumped again meanwhile
     if (this.stage) this.stage.port.postMessage('open');
@@ -157,7 +279,8 @@ export class SpatialEngine {
     this.yaws = this.manifest.yaws;
     this.set = await this.#fetchSet(this.#entry(this.hrtfId));
 
-    this.source = new MediaElementAudioSourceNode(ctx, { mediaElement: this.audio });
+    // every element feeds the same input; only the one playing makes sound
+    this.sources = this.media.map((el) => new MediaElementAudioSourceNode(ctx, { mediaElement: el }));
     this.input = new GainNode(ctx, { channelCount: 2, channelCountMode: 'explicit', channelInterpretation: 'speakers' });
     const split = new ChannelSplitterNode(ctx, { numberOfOutputs: 2 });
     this.direct = new GainNode(ctx, { gain: 1 });
@@ -167,7 +290,18 @@ export class SpatialEngine {
     this.dry = new GainNode(ctx, { gain: this.spatial ? 0 : 1 });
     this.out = new GainNode(ctx, { gain: 1 });
 
-    this.source.connect(this.input);
+    // each element has its own gain, so one track can hand over to the next
+    this.mediaGains = this.sources.map((src) => {
+      const g = new GainNode(ctx, { gain: 1 });
+      src.connect(g).connect(this.input);
+      return g;
+    });
+    // level taps (before the gain): is the music still sounding as a track ends?
+    this.taps = this.sources.map((src) => {
+      const a = new AnalyserNode(ctx, { fftSize: 1024 });
+      src.connect(a);
+      return a;
+    });
     this.input.connect(split);
     this.input.connect(this.dry);
 
@@ -440,7 +574,7 @@ export class SpatialEngine {
 
   setAmount(a) {
     this.amount = a;
-    if (!this.ctx) return;
+    if (!this.space) return;                 // not built yet: #build reads this.amount
     const t = this.ctx.currentTime;
     this.space.gain.setTargetAtTime(a, t, FADE);
     this.comp.gain.setTargetAtTime(this.#compFor(a), t, FADE);
@@ -448,7 +582,7 @@ export class SpatialEngine {
 
   setSpatial(on) {
     this.spatial = on;
-    if (!this.ctx) return;
+    if (!this.wet) return;                   // not built yet: #build reads this.spatial
     const t = this.ctx.currentTime;
     this.wet.gain.setTargetAtTime(on ? 1 : 0, t, FADE);
     this.dry.gain.setTargetAtTime(on ? 0 : 1, t, FADE);
