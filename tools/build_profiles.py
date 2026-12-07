@@ -29,13 +29,45 @@ plus web/profiles/manifest.json with layout + static loudness data.
 import json
 import os
 import struct
+from typing import Any, NotRequired, TypedDict
 
 import numpy as np
+from numpy.typing import NDArray
+
+Arr = NDArray[Any]               # real or complex array (spectra, responses)
+Pair = list[list[Arr]]           # X[input][ear], input 0 = L, 1 = R; ear 0 = left
 
 C = 343.0          # speed of sound, m/s
 HEAD_A = 0.0875    # head radius, m
 OCT = np.array([63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000], float)
 RATES = (44100, 48000)
+
+
+class Profile(TypedDict):
+    id: str
+    space_db: float
+    room: tuple[float, float, float]
+    listener: tuple[float, float, float]
+    front_az: float
+    front_r: float
+    wall_alpha: list[float]
+    floor_alpha: list[float]
+    ceil_alpha: list[float]
+    rt60: list[float]
+    drr_db: float
+    order: int
+    scatter: float
+    tail_hp: float
+    # name, az, el, gain, delay ms, k, hp Hz, lp Hz
+    env: list[tuple[str, float, float, float, float, float, float, float]]
+
+
+class Speaker(TypedDict):
+    role: str
+    az: float
+    el: float
+    gain: float
+
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "web", "profiles")
@@ -46,60 +78,60 @@ OUT = os.path.join(ROOT, "web", "profiles")
 #   middle of the mix: a stable front stage, lateral / rear / overhead
 #   envelopment, and a short, smooth decay that never smears the music.
 # --------------------------------------------------------------------------
-PROFILE = dict(
-    id="spatial", space_db=-4.0,
-    room=(12.0, 9.5, 5.5), listener=(5.6, 4.75, 1.25),
-    front_az=32.0, front_r=2.0,
-    wall_alpha=[0.12, 0.16, 0.22, 0.28, 0.32, 0.35, 0.38, 0.42, 0.48],
-    floor_alpha=[0.06, 0.10, 0.16, 0.25, 0.32, 0.36, 0.38, 0.40, 0.44],
-    ceil_alpha=[0.18, 0.28, 0.38, 0.42, 0.44, 0.44, 0.45, 0.47, 0.50],
-    rt60=[0.9, 0.86, 0.82, 0.78, 0.74, 0.68, 0.58, 0.45, 0.32],
-    drr_db=4.0, order=3, scatter=0.35, tail_hp=110.0,
-    env=[  # name, az, el, gain, delay ms, k, hp Hz, lp Hz
+PROFILE: Profile = {
+    "id": "spatial", "space_db": -4.0,
+    "room": (12.0, 9.5, 5.5), "listener": (5.6, 4.75, 1.25),
+    "front_az": 32.0, "front_r": 2.0,
+    "wall_alpha": [0.12, 0.16, 0.22, 0.28, 0.32, 0.35, 0.38, 0.42, 0.48],
+    "floor_alpha": [0.06, 0.10, 0.16, 0.25, 0.32, 0.36, 0.38, 0.40, 0.44],
+    "ceil_alpha": [0.18, 0.28, 0.38, 0.42, 0.44, 0.44, 0.45, 0.47, 0.50],
+    "rt60": [0.9, 0.86, 0.82, 0.78, 0.74, 0.68, 0.58, 0.45, 0.32],
+    "drr_db": 4.0, "order": 3, "scatter": 0.35, "tail_hp": 110.0,
+    "env": [
         ("side", 95.0, 5.0, 0.30, 11.0, 0.55, 180.0, 14000.0),
         ("rear", 145.0, 0.0, 0.20, 19.0, 0.55, 200.0, 9000.0),
         ("top", 50.0, 50.0, 0.18, 7.0, 0.25, 900.0, 16000.0),
     ],
-)
+}
 
 
 # --------------------------------------------------------------------------
 # helpers
 # --------------------------------------------------------------------------
-def unit(az_deg, el_deg):
+def unit(az_deg: float, el_deg: float) -> Arr:
     az, el = np.radians(az_deg), np.radians(el_deg)
     return np.array([np.cos(el) * np.cos(az), np.cos(el) * np.sin(az), np.sin(el)])
 
 
-def interp_oct(values, f):
+def interp_oct(values: list[float], f: Arr) -> Arr:
     """log-frequency interpolation of octave-band values onto f."""
     lf = np.log2(np.maximum(f, 1.0))
     return np.interp(lf, np.log2(OCT), np.asarray(values, float))
 
 
-def bell_db(f, fc, gain_db, q):
+def bell_db(f: Arr, fc: float, gain_db: float, q: float) -> Arr:
     """smooth log-frequency bell, in dB."""
     x = np.log2(np.maximum(f, 1.0) / fc) * q * 1.6
     return gain_db * np.exp(-0.5 * x * x)
 
 
-def shelf_db(f, fc, gain_db, high=True):
+def shelf_db(f: Arr, fc: float, gain_db: float, high: bool = True) -> Arr:
     x = np.log2(np.maximum(f, 1.0) / fc) * 2.5
     s = 0.5 * (1.0 + np.tanh(x))
     return gain_db * (s if high else 1.0 - s)
 
 
-def hp_mag(f, fc, order=1):
+def hp_mag(f: Arr, fc: float, order: int = 1) -> Arr:
     r = (f / fc) ** 2
     return (r / (1.0 + r)) ** (0.5 * order)
 
 
-def lp_mag(f, fc, order=1):
+def lp_mag(f: Arr, fc: float, order: int = 1) -> Arr:
     r = (f / fc) ** 2
     return (1.0 / (1.0 + r)) ** (0.5 * order)
 
 
-def lr4(f, fc):
+def lr4(f: Arr, fc: float) -> tuple[Arr, Arr]:
     """Linkwitz-Riley 4th-order crossover (complex low-pass, high-pass).
     LP + HP is an all-pass: flat magnitude, so the two bands rejoin cleanly."""
     s = 1j * f / fc
@@ -110,10 +142,10 @@ def lr4(f, fc):
 BASS_FC = 80.0     # Hz: below this the original passes straight through
 
 
-EARS = {0: np.array([0.0, 1.0, 0.0]), 1: np.array([0.0, -1.0, 0.0])}  # 0=left, 1=right
+EARS: dict[int, Arr] = {0: np.array([0.0, 1.0, 0.0]), 1: np.array([0.0, -1.0, 0.0])}  # 0=left, 1=right
 
 
-def hrtf_model(vec, f, ear):
+def hrtf_model(vec: Arr, f: Arr, ear: int) -> Arr:
     """Structural HRTF (Brown & Duda style) for a unit direction, one ear.
     Returns complex response on grid f, relative to the head centre."""
     vec = vec / np.linalg.norm(vec)
@@ -167,44 +199,63 @@ def hrtf_model(vec, f, ear):
 # listener to listener (pinna shape). Each one gets its own complete set of
 # responses, neutrality EQ and loudness data; nothing else differs.
 HRTF_DIR = os.path.join(ROOT, "tools", "hrtf")
-HRTFS = [
-    dict(id="kemar", label="KEMAR", note="MIT KEMAR dummy head (default)", src="mit"),
-    dict(id="ku100", label="KU100", note="Neumann KU100 dummy head, SADIE II", src="sadie-ku100.hrir"),
-    dict(id="h003", label="Listener A", note="human subject 003, SADIE II", src="sadie-human-003.hrir", sym=True),
-    dict(id="h009", label="Listener B", note="human subject 009, SADIE II", src="sadie-human-009.hrir", sym=True),
+
+
+class HrtfSpec(TypedDict):
+    id: str
+    label: str
+    note: str
+    src: str
+    sym: NotRequired[bool]
+
+
+HRTFS: list[HrtfSpec] = [
+    {"id": "kemar", "label": "KEMAR", "note": "MIT KEMAR dummy head (default)", "src": "mit"},
+    {"id": "ku100", "label": "KU100", "note": "Neumann KU100 dummy head, SADIE II", "src": "sadie-ku100.hrir"},
+    {"id": "h003", "label": "Listener A", "note": "human subject 003, SADIE II",
+     "src": "sadie-human-003.hrir", "sym": True},
+    {"id": "h009", "label": "Listener B", "note": "human subject 009, SADIE II",
+     "src": "sadie-human-009.hrir", "sym": True},
 ]
 ACTIVE = {"id": "kemar"}          # HRTF used by hrtf(); set per build
 PRE = 16                          # samples kept before the onset of an aligned HRIR
 
 
-def _resample(h, src_fs, fs):
+def _resample(h: Arr, src_fs: int, fs: int) -> Arr:
     if src_fs == fs:
         return h
     from fractions import Fraction
+
     from scipy.signal import resample_poly
     q = Fraction(fs, src_fs).limit_denominator(1000)
     return resample_poly(h, q.numerator, q.denominator, axis=-1)
 
 
-def _load_mit(fs):
+def _load_mit(fs: int) -> tuple[Arr, Arr, Arr]:
     """MIT KEMAR compact set (Gardner & Martin, 1994): right hemisphere,
     mirrored to the left. Returns az (+ = left), el, ir[n, 2, taps]."""
     from scipy.io import wavfile
     d0 = os.path.join(HRTF_DIR, "kemar_compact")
-    az, el, ir = [], [], []
+    az: list[float] = []
+    el: list[float] = []
+    ir: list[Arr] = []
     for d in os.listdir(d0):
         e = int(d[4:])
         for fn in sorted(os.listdir(os.path.join(d0, d))):
             a = int(fn.split("e")[1][:3])          # clockwise, + = right
             r, h = wavfile.read(os.path.join(d0, d, fn))
             h = _resample(h.astype(float).T / 32768.0, r, fs)   # ch0: left ear
-            az.append(-a); el.append(e); ir.append(h)
+            az.append(-a)
+            el.append(e)
+            ir.append(h)
             if 0 < a < 180:                        # mirror image on the left
-                az.append(a); el.append(e); ir.append(h[::-1])
+                az.append(a)
+                el.append(e)
+                ir.append(h[::-1])
     return np.array(az, float), np.array(el, float), np.array(ir)
 
 
-def _load_sadie(fn, fs):
+def _load_sadie(fn: str, fs: int) -> tuple[Arr, Arr, Arr]:
     """SADIE II (University of York, Apache-2.0), diffuse-field compensated,
     compact float32 container: positions are (az + = right, el, r)."""
     with open(os.path.join(HRTF_DIR, "sadie", fn), "rb") as fh:
@@ -227,7 +278,7 @@ class HrtfSet:
     smoothly, so a 5 deg head-tracking grid never jumps between neighbours.
     """
 
-    def __init__(self, az, el, ir, fs, symmetric=False):
+    def __init__(self, az: Arr, el: Arr, ir: Arr, fs: int, symmetric: bool = False) -> None:
         self.fs = fs
         self.symmetric = symmetric
         az = (az + 180.0) % 360.0 - 180.0
@@ -242,12 +293,12 @@ class HrtfSet:
                 seg = h[lo:]
                 self.al[k, e, PRE - (o - lo):PRE - (o - lo) + len(seg)] = seg
                 self.onset[k, e] = o
-        rings = {}
+        rings: dict[int, list[int]] = {}
         for k in range(n):
-            rings.setdefault(round(el[k]), []).append(k)
+            rings.setdefault(round(float(el[k])), []).append(k)
         # usable rings: full circles that are not a sparse extra ring next to
         # a dense one (it would make the azimuth interpolation coarse), plus poles
-        self.rings = []
+        self.rings: list[tuple[float, Arr, Arr]] = []
         for e in sorted(rings):
             ks = rings[e]
             dense = max(len(v) for e2, v in rings.items() if abs(e2 - e) <= 12)
@@ -256,17 +307,18 @@ class HrtfSet:
                 self.rings.append((float(e), np.array([az[k] for k in ks]), np.array(ks)))
         self.ring_el = np.array([r[0] for r in self.rings])
 
-    def _ring_weights(self, ring, a):
+    @staticmethod
+    def _ring_weights(ring: tuple[float, Arr, Arr], a: float) -> list[tuple[int, float]]:
         _, azs, ks = ring
         if len(ks) == 1:
-            return [(ks[0], 1.0)]
-        j = np.searchsorted(azs, a)                # azs[j-1] <= a < azs[j], with wrap
+            return [(int(ks[0]), 1.0)]
+        j = int(np.searchsorted(azs, a))           # azs[j-1] <= a < azs[j], with wrap
         a0, a1 = azs[j - 1], azs[j % len(azs)]
         span = (a1 - a0) % 360.0 or 360.0
         w = ((a - a0) % 360.0) / span
-        return [(ks[j - 1], 1.0 - w), (ks[j % len(ks)], w)]
+        return [(int(ks[j - 1]), 1.0 - w), (int(ks[j % len(ks)]), w)]
 
-    def weights(self, az, el):
+    def weights(self, az: float, el: float) -> list[tuple[int, float]]:
         az = (az + 180.0) % 360.0 - 180.0
         re = self.ring_el
         if el <= re[0]:
@@ -278,7 +330,7 @@ class HrtfSet:
         return ([(k, w * (1 - we)) for k, w in self._ring_weights(self.rings[i - 1], az)]
                 + [(k, w * we) for k, w in self._ring_weights(self.rings[i], az)])
 
-    def _mix(self, az, el, ear):
+    def _mix(self, az: float, el: float, ear: int) -> tuple[Arr, float]:
         h = np.zeros(self.al.shape[2])
         tau = 0.0
         for k, w in self.weights(az, el):
@@ -287,7 +339,7 @@ class HrtfSet:
                 tau += w * self.onset[k, ear]
         return h, tau
 
-    def spectrum(self, az, el, ear, f):
+    def spectrum(self, az: float, el: float, ear: int, f: Arr) -> Arr:
         n = 2 * (len(f) - 1)
         h, tau = self._mix(az, el, ear)
         if self.symmetric:
@@ -300,10 +352,10 @@ class HrtfSet:
         return np.fft.rfft(h, n) * np.exp(-2j * np.pi * f * tau / self.fs)
 
 
-_sets = {}
+_sets: dict[tuple[str, int], HrtfSet] = {}
 
 
-def hrtf_set(hid, fs):
+def hrtf_set(hid: str, fs: int) -> HrtfSet:
     key = (hid, fs)
     if key not in _sets:
         spec = next(h for h in HRTFS if h["id"] == hid)
@@ -312,29 +364,29 @@ def hrtf_set(hid, fs):
     return _sets[key]
 
 
-def hrtf(vec, f, ear):
+def hrtf(vec: Arr, f: Arr, ear: int) -> Arr:
     """Measured HRTF of the active set for one ear on the rfft grid f
     (ear 0 = left). Falls back to the structural model if data are missing."""
     if not os.path.isdir(HRTF_DIR):
         return hrtf_model(vec, f, ear)
-    fs = int(round(2 * f[-1]))
+    fs = round(2 * float(f[-1]))
     vec = vec / np.linalg.norm(vec)
     az = np.degrees(np.arctan2(vec[1], vec[0]))          # + = left
     el = np.degrees(np.arcsin(np.clip(vec[2], -1, 1)))
     return hrtf_set(ACTIVE["id"], fs).spectrum(az, el, ear, f)
 
 
-def velvet(f, rng, length_s=0.006, density=2200):
+def velvet(f: Arr, rng: np.random.Generator, length_s: float = 0.006, density: int = 2200) -> Arr:
     """Short velvet-noise decorrelator, unit energy."""
     n = max(4, int(length_s * density))
     t = np.sort(rng.uniform(0, length_s, n))
-    a = rng.choice([-1.0, 1.0], n) * np.exp(-t / (length_s * 0.6))
+    a = np.asarray(rng.choice([-1.0, 1.0], n), dtype=float) * np.exp(-t / (length_s * 0.6))
     a /= np.sqrt(np.sum(a * a))
     w = 2 * np.pi * f
     return (a[None, :] * np.exp(-1j * w[:, None] * t[None, :])).sum(axis=1)
 
 
-def smooth_oct(f, p, frac=1 / 3):
+def smooth_oct(f: Arr, p: Arr, frac: float = 1 / 3) -> Arr:
     """Fractional-octave smoothing of a power spectrum on a linear grid."""
     cs = np.concatenate([[0.0], np.cumsum(p)])
     lo = np.searchsorted(f, f * 2 ** (-frac / 2))
@@ -343,7 +395,7 @@ def smooth_oct(f, p, frac=1 / 3):
     return (cs[hi] - cs[lo]) / (hi - lo)
 
 
-def min_phase(mag, n):
+def min_phase(mag: Arr, n: int) -> Arr:
     """Minimum-phase spectrum (rfft grid) from a magnitude response."""
     logm = np.log(np.maximum(mag, 1e-6))
     cep = np.fft.irfft(logm, n)
@@ -357,7 +409,8 @@ def min_phase(mag, n):
 # --------------------------------------------------------------------------
 # building blocks
 # --------------------------------------------------------------------------
-def image_sources(p, src, listener, f, rng, t0, yaw=0.0):
+def image_sources(p: Profile, src: Arr, listener: Arr, f: Arr, rng: np.random.Generator,
+                  t0: float, yaw: float = 0.0) -> tuple[list[Arr], float]:
     """Early reflections (both ears) of one source, excluding the direct path."""
     Lx, Ly, Lz = p["room"]
     lst = np.array(listener)
@@ -368,13 +421,13 @@ def image_sources(p, src, listener, f, rng, t0, yaw=0.0):
     beta_f = np.sqrt(1 - np.clip(interp_oct(p["floor_alpha"], f), 0, 0.99))
     beta_c = np.sqrt(1 - np.clip(interp_oct(p["ceil_alpha"], f), 0, 0.99))
     air_db_per_m = 0.0035 * (f / 1000.0) ** 1.7
-    t_mix = max(0.025, np.sqrt(Lx * Ly * Lz) / 1000.0)
+    t_mix = max(0.025, float(np.sqrt(Lx * Ly * Lz)) / 1000.0)
     t_end = t_mix * 2.2
 
     out = [np.zeros_like(f, dtype=complex), np.zeros_like(f, dtype=complex)]
     N = p["order"]
 
-    def axis(n, s_, L):
+    def axis(n: int, s_: float, L: float) -> tuple[float, int, int]:
         x = n * L + s_ if n % 2 == 0 else (n + 1) * L - s_
         if n > 0:
             hi_, lo_ = (n + 1) // 2, n // 2
@@ -412,14 +465,15 @@ def image_sources(p, src, listener, f, rng, t0, yaw=0.0):
     return out, t_mix
 
 
-def diffuse_tail(p, n, fs, f, rng, t_start, t_mix):
+def diffuse_tail(p: Profile, n: int, fs: int, f: Arr, rng: np.random.Generator,
+                 t_start: float, t_mix: float) -> list[Arr]:
     """Binaural late reverberation with per-octave decay and diffuse coherence."""
     t = np.arange(n) / fs
     rt = np.asarray(p["rt60"], float)
     # complementary raised-cosine band windows in log2 frequency
     lf = np.log2(np.maximum(f, 1.0))
     centers = np.log2(OCT)
-    W = []
+    W: list[Arr] = []
     for i, c_ in enumerate(centers):
         x = (lf - c_)
         wnd = np.where(np.abs(x) < 1, 0.5 * (1 + np.cos(np.pi * x)), 0.0)
@@ -448,18 +502,18 @@ def diffuse_tail(p, n, fs, f, rng, t_start, t_mix):
     return spec
 
 
-YAWS = list(range(-90, 91, 5))    # head orientations rendered ahead of time (5 deg grid)
+YAWS: list[int] = list(range(-90, 91, 5))    # head orientations rendered ahead of time (5 deg grid)
 NEAR_S = 0.08                     # length of the orientation-dependent part (energy beyond 60 ms < -70 dB)
 
 
-def head(vec, yaw):
+def head(vec: Arr, yaw: float) -> Arr:
     """World direction -> head-relative direction for a head turned `yaw` deg (+ = left)."""
     a = np.radians(-yaw)
     c, s_ = np.cos(a), np.sin(a)
     return np.array([c * vec[0] - s_ * vec[1], s_ * vec[0] + c * vec[1], vec[2]])
 
 
-def geometry(p, f, fs, yaw):
+def geometry(p: Profile, f: Arr, fs: int, yaw: float) -> tuple[Pair, Pair, list[Speaker], float]:
     """Direct sound + early reflections + envelopment for one head orientation.
     Uses a fixed random seed so every orientation shares the same room."""
     rng = np.random.default_rng(sum(map(ord, p["id"])) * 1009 + 17)
@@ -467,8 +521,8 @@ def geometry(p, f, fs, yaw):
     lst = np.array(p["listener"])
     r = p["front_r"]
     t0 = r / C - 0.0015          # direct sound arrives ~1.5 ms into the IR
-    D = [[None, None], [None, None]]          # D[input][ear], input 0=L 1=R
-    S = [[np.zeros_like(f, dtype=complex) for _ in range(2)] for _ in range(2)]
+    D: Pair = [[np.zeros_like(f, dtype=complex) for _ in range(2)] for _ in range(2)]
+    S: Pair = [[np.zeros_like(f, dtype=complex) for _ in range(2)] for _ in range(2)]
     t_mix = 0.03
     for i, sgn in ((0, 1.0), (1, -1.0)):
         v = unit(sgn * p["front_az"], 0.0)
@@ -479,8 +533,8 @@ def geometry(p, f, fs, yaw):
         for ear in (0, 1):
             S[i][ear] += refl[ear]
 
-    layout = [dict(role="front", az=p["front_az"], el=0.0, gain=1.0),
-              dict(role="front", az=-p["front_az"], el=0.0, gain=1.0)]
+    layout: list[Speaker] = [{"role": "front", "az": p["front_az"], "el": 0.0, "gain": 1.0},
+                             {"role": "front", "az": -p["front_az"], "el": 0.0, "gain": 1.0}]
     for (name, az, el, g, dly, k, hpf, lpf) in p["env"]:
         for side, sgn in ((0, 1.0), (1, -1.0)):
             v = unit(sgn * az, el)
@@ -492,29 +546,29 @@ def geometry(p, f, fs, yaw):
             for ear in (0, 1):
                 S[side][ear] += base[ear]
                 S[1 - side][ear] -= k * base[ear]
-            layout.append(dict(role=name, az=sgn * az, el=el, gain=g))
+            layout.append({"role": name, "az": sgn * az, "el": el, "gain": g})
     return D, S, layout, t_mix
 
 
-def pw(x, y):
+def pw(x: Arr, y: Arr) -> Arr:
     return 0.5 * (np.abs(x) ** 2 + np.abs(y) ** 2)
 
 
-def avg_pow(X):
+def avg_pow(X: Pair) -> Arr:
     cen = pw(X[0][0] + X[1][0], X[0][1] + X[1][1]) / 2
     wid = 0.5 * (pw(X[0][0], X[0][1]) + pw(X[1][0], X[1][1]))
     return 0.5 * (cen + wid)
 
 
-def add(X, Y):
+def add(X: Pair, Y: Pair) -> Pair:
     return [[X[i][e] + Y[i][e] for e in (0, 1)] for i in (0, 1)]
 
 
-def scale(X, H):
+def scale(X: Pair, H: Arr) -> Pair:
     return [[X[i][e] * H for e in (0, 1)] for i in (0, 1)]
 
 
-def build(p, fs):
+def build(p: Profile, fs: int) -> tuple[Arr, Arr, list[Speaker], dict[str, float], int, float]:
     rt_max = max(p["rt60"])
     length = int(fs * (rt_max * 1.05 + 0.12))
     n = 1 << int(np.ceil(np.log2(length + fs * 0.2)))
@@ -530,12 +584,12 @@ def build(p, fs):
     first_refl = 2 * min(lst[0], Lx - lst[0], lst[1], Ly - lst[1], lst[2], Lz - lst[2]) / C
     t_start = max(0.004, first_refl * 0.8)
     e_direct = np.mean([np.sum(np.abs(D0[i][0]) ** 2 + np.abs(D0[i][1]) ** 2) for i in (0, 1)])
-    T = [[None, None], [None, None]]
-    for i in (0, 1):
+    T: Pair = []
+    for _ in (0, 1):
         tail = diffuse_tail(p, n, fs, f, rng_t, t_start, t_mix)
         e_tail = np.sum(np.abs(tail[0]) ** 2 + np.abs(tail[1]) ** 2)
         g = np.sqrt(e_direct * 10 ** (-p["drr_db"] / 10) / e_tail)
-        T[i] = [tail[0] * g, tail[1] * g]
+        T.append([tail[0] * g, tail[1] * g])
 
     # ---- neutrality EQ: M/S shuffler (designed at the reference orientation)
     # M' = EQ_M * M,  S' = EQ_S * S  makes centre content flat (|Hi+Hc| -> 1)
@@ -549,14 +603,11 @@ def build(p, fs):
     eq_s = np.clip(0.5 / np.sqrt(np.maximum(p_sid, 1e-12)), 10 ** (-10 / 20), 10 ** (14 / 20))
     EQ_M, EQ_S = min_phase(eq_m, n), min_phase(eq_s, n)
 
-    def shuffle(X):
-        out = [[None, None], [None, None]]
-        for ear in (0, 1):
-            m = (X[0][ear] + X[1][ear]) * EQ_M
-            sd = (X[0][ear] - X[1][ear]) * EQ_S
-            out[0][ear] = 0.5 * (m + sd)
-            out[1][ear] = 0.5 * (m - sd)
-        return out
+    def shuffle(X: Pair) -> Pair:
+        m = [(X[0][ear] + X[1][ear]) * EQ_M for ear in (0, 1)]
+        sd = [(X[0][ear] - X[1][ear]) * EQ_S for ear in (0, 1)]
+        return [[0.5 * (m[ear] + sd[ear]) for ear in (0, 1)],
+                [0.5 * (m[ear] - sd[ear]) for ear in (0, 1)]]
 
     D0s, N0s, Ts = shuffle(D0), shuffle(N0), shuffle(T)
 
@@ -574,15 +625,15 @@ def build(p, fs):
     mids = [D0s[0][e][xb] + D0s[1][e][xb] for e in (0, 1)]
     ref_db = [20 * np.log10(np.abs(m)) for m in mids]       # magnitude without the split
 
-    def ripple(d):
+    def ripple(d: float) -> float:
         byp = LP4[xb] * np.exp(-1j * w[xb] * d)
-        return sum(np.mean((20 * np.log10(np.abs(byp + HP4[xb] * m) + 1e-12) - r) ** 2)
-                   for m, r in zip(mids, ref_db))
+        return float(sum(np.mean((20 * np.log10(np.abs(byp + HP4[xb] * m) + 1e-12) - r) ** 2)
+                         for m, r in zip(mids, ref_db, strict=True)))
     grid = np.arange(0, 0.010, 0.25 / fs)
     d_bass = float(grid[np.argmin([ripple(d) for d in grid])])
     BYPASS = LP4 * np.exp(-1j * w * d_bass)
 
-    def split(X, direct):
+    def split(X: Pair, direct: bool) -> Pair:
         out = [[X[i][e] * HP4 for e in (0, 1)] for i in (0, 1)]
         if direct:
             out[0][0] = out[0][0] + BYPASS
@@ -607,14 +658,15 @@ def build(p, fs):
     # ---- to time domain -----------------------------------------------------
     near_len = int(NEAR_S * fs)
 
-    def td(X, L, fade_s):
+    def td(X: Pair, L: int, fade_s: float) -> list[Arr]:
         fade = np.ones(L)
         nf = int(fade_s * fs)
         fade[-nf:] = 0.5 * (1 + np.cos(np.linspace(0, np.pi, nf)))
         return [(np.fft.irfft(X[i][e], n)[:L] * fade).astype(np.float32) for i in (0, 1) for e in (0, 1)]
 
     tail_ch = td(scale(Ts, SP), length, 0.08)
-    near_ch, trunc = [], 0.0
+    near_ch: list[Arr] = []
+    trunc = 0.0
     for yaw in YAWS:
         if yaw == 0:
             Dy, Ny = D0s, N0s
@@ -624,33 +676,33 @@ def build(p, fs):
         Ny = scale(Ny, SP)
         for comp in (Dy, Ny):
             full = [np.fft.irfft(comp[i][e], n) for i in (0, 1) for e in (0, 1)]
-            trunc = max(trunc, max(np.sum(x[near_len:] ** 2) / np.sum(x ** 2) for x in full))
+            trunc = max(trunc, max(float(np.sum(x[near_len:] ** 2) / np.sum(x ** 2)) for x in full))
         near_ch += td(Dy, near_len, 0.02) + td(Ny, near_len, 0.02)
 
     # ---- static loudness data at the reference orientation ------------------
     i0 = YAWS.index(0) * 8
 
-    def spec(x):
+    def spec(x: Arr) -> Arr:
         return np.fft.rfft(x.astype(float), n)
 
     Dt = [[spec(near_ch[i0 + i * 2 + e]) for e in (0, 1)] for i in (0, 1)]
     St = [[spec(near_ch[i0 + 4 + i * 2 + e]) + spec(tail_ch[i * 2 + e]) for e in (0, 1)] for i in (0, 1)]
 
-    def energies(Dc, Sc, a):
+    def energies(Dc: Pair, Sc: Pair, a: float) -> float:
         cen = 0.5 * (np.abs(Dc[0][0] + Dc[1][0] + a * (Sc[0][0] + Sc[1][0])) ** 2
                      + np.abs(Dc[0][1] + Dc[1][1] + a * (Sc[0][1] + Sc[1][1])) ** 2)
-        sid = 0.5 * sum(np.abs(Dc[i][e] + a * Sc[i][e]) ** 2 for i in (0, 1) for e in (0, 1))
+        sid = np.asarray(0.5 * sum(np.abs(Dc[i][e] + a * Sc[i][e]) ** 2 for i in (0, 1) for e in (0, 1)))
         return float(np.mean(0.5 * cen[band] + 0.5 * sid[band]))
 
     one, zero = np.ones_like(f), np.zeros_like(f)
     ref_e = energies([[one, zero], [zero, one]], [[zero, zero], [zero, zero]], 0.0)
-    loud = {f"{a:.2f}": energies(Dt, St, a) / ref_e for a in np.linspace(0, 1.5, 7)}
+    loud = {f"{a:.2f}": energies(Dt, St, float(a)) / ref_e for a in np.linspace(0, 1.5, 7)}
 
     return (np.stack(near_ch, axis=1), np.stack(tail_ch, axis=1), layout, loud,
-            length, 10 * np.log10(max(trunc, 1e-30)))
+            length, float(10 * np.log10(max(trunc, 1e-30))))
 
 
-def write_wav_f32(path, data, fs):
+def write_wav_f32(path: str, data: Arr, fs: int) -> None:
     """IEEE-float WAV (format 3), interleaved."""
     data = np.ascontiguousarray(data, dtype="<f4")
     nch = data.shape[1]
@@ -668,36 +720,41 @@ def write_wav_f32(path, data, fs):
         fh.write(raw)
 
 
-def main():
+def main() -> None:
     os.makedirs(OUT, exist_ok=True)
     for old in os.listdir(OUT):
         if old.endswith(".wav"):
             os.remove(os.path.join(OUT, old))
     p = PROFILE
-    manifest = dict(
-        version=4, id=p["id"], yaws=YAWS,
-        near_channels="per yaw: direct.LL, direct.LR, direct.RL, direct.RR, early.LL, early.LR, early.RL, early.RR",
-        tail_channels="tail.LL, tail.LR, tail.RL, tail.RR",
-        room=list(p["room"]), listener=list(p["listener"]), rt60_1k=p["rt60"][4],
-        default_hrtf=HRTFS[0]["id"], hrtfs=[])
+    entries: list[dict[str, Any]] = []
+    manifest: dict[str, Any] = {
+        "version": 4, "id": p["id"], "yaws": YAWS,
+        "near_channels": "per yaw: direct.LL, direct.LR, direct.RL, direct.RR, "
+                         "early.LL, early.LR, early.RL, early.RR",
+        "tail_channels": "tail.LL, tail.LR, tail.RL, tail.RR",
+        "room": list(p["room"]), "listener": list(p["listener"]), "rt60_1k": p["rt60"][4],
+        "default_hrtf": HRTFS[0]["id"], "hrtfs": entries}
     for h in HRTFS:
         ACTIVE["id"] = h["id"]
-        entry = dict(id=h["id"], label=h["label"], note=h["note"], files={}, loudness={})
+        files: dict[str, dict[str, str]] = {}
+        loudness: dict[str, dict[str, float]] = {}
+        entry: dict[str, Any] = {"id": h["id"], "label": h["label"], "note": h["note"],
+                                 "files": files, "loudness": loudness}
         for fs in RATES:
             near, tail, layout, loud, length, trunc_db = build(p, fs)
             fn_n, fn_t = f"{p['id']}-{h['id']}_near_{fs}.wav", f"{p['id']}-{h['id']}_tail_{fs}.wav"
             write_wav_f32(os.path.join(OUT, fn_n), near, fs)
             write_wav_f32(os.path.join(OUT, fn_t), tail, fs)
-            entry["files"][str(fs)] = dict(near=fn_n, tail=fn_t)
-            entry["loudness"][str(fs)] = loud
+            files[str(fs)] = {"near": fn_n, "tail": fn_t}
+            loudness[str(fs)] = loud
             manifest["layout"] = layout
             manifest["length_s"] = round(length / fs, 3)
             print(f"{h['id']:6s} {fs}: near {near.shape} tail {tail.shape}"
                   f"  truncation loss {trunc_db:.0f} dB  loud(1.0) {loud['1.00']:.3f}", flush=True)
-        manifest["hrtfs"].append(entry)
+        entries.append(entry)
     # the default set also at the top level (older readers, tests)
-    manifest["files"] = manifest["hrtfs"][0]["files"]
-    manifest["loudness"] = manifest["hrtfs"][0]["loudness"]
+    manifest["files"] = entries[0]["files"]
+    manifest["loudness"] = entries[0]["loudness"]
     with open(os.path.join(OUT, "manifest.json"), "w", encoding="utf-8") as fh:
         json.dump(manifest, fh, ensure_ascii=False, indent=2)
     print("manifest written")

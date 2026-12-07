@@ -21,13 +21,18 @@ import subprocess
 import sys
 import tempfile
 import threading
+from dataclasses import dataclass, field
+from typing import Any
 
 import numpy as np
+from numpy.typing import NDArray
 from scipy.io import wavfile
 from scipy.signal import resample_poly
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from verify import load_profile, render, third_oct_db, st_level  # noqa: E402
+# tools/ is on sys.path when this file is run as a script
+from verify import crest, load_profile, lra, render, st_level, third_oct_db
+
+Arr = NDArray[Any]
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WEB = os.path.join(ROOT, "web")
@@ -39,6 +44,16 @@ CHROME = [
     r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
     "/usr/bin/google-chrome", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
 ]
+
+
+@dataclass
+class Results:
+    """What the browser posts back."""
+    captures: dict[str, tuple[int, Arr]] = field(default_factory=lambda: dict[str, tuple[int, Arr]]())
+    guard: tuple[int, int, float] = (0, 1, 1.0)        # samples reduced, total, deepest gain
+    tracker: dict[str, Any] = field(default_factory=lambda: dict[str, Any]())
+    status: str = "timeout"
+
 
 HARNESS = """<!DOCTYPE html><html><body><script type="module">
 import { SpatialEngine } from '/js/engine.js';
@@ -81,19 +96,21 @@ async function tracking() {
   t.stop();
   await post('/_e2e/tracker', JSON.stringify({ ok, states }));
 }
-try { await run('spatial'); await run('original'); await run('yaw30'); await run('loud'); await tracking(); await post('/_e2e/done', 'ok'); }
-catch (e) { await post('/_e2e/done', 'ERR ' + e); }
+try {
+  for (const m of ['spatial', 'original', 'yaw30', 'loud']) await run(m);
+  await tracking();
+  await post('/_e2e/done', 'ok');
+} catch (e) { await post('/_e2e/done', 'ERR ' + e); }
 </script></body></html>"""
 
 
-def make_song(fs=FS, dur=DUR, seed=3):
+def make_song(fs: int = FS, dur: float = DUR, seed: int = 3) -> Arr:
     rng = np.random.default_rng(seed)
     n = int(fs * dur)
-    t = np.arange(n) / fs
     L, R = np.zeros(n), np.zeros(n)
     beat = 60 / 112
 
-    def add(sig, start, pan):  # constant-power pan, -1 .. 1
+    def add(sig: Arr, start: float, pan: float) -> None:  # constant-power pan, -1 .. 1
         a = (pan + 1) * np.pi / 4
         s = int(start * fs)
         m = min(len(sig), n - s)
@@ -121,17 +138,18 @@ def make_song(fs=FS, dur=DUR, seed=3):
         sw = np.sin(np.pi * tt / tt[-1]) ** 2
         for j, m in enumerate(chord):
             f0 = 440 * 2 ** ((m - 69) / 12)
-            add(sum(np.sin(2 * np.pi * f0 * h * tt + j) / h for h in (1, 2, 3)) * sw * 0.05,
-                k * 4 * beat, (-0.6, 0.0, 0.6)[j])
+            tone = (np.sin(2 * np.pi * f0 * tt + j) + np.sin(2 * np.pi * f0 * 2 * tt + j) / 2
+                    + np.sin(2 * np.pi * f0 * 3 * tt + j) / 3)
+            add(tone * sw * 0.05, k * 4 * beat, (-0.6, 0.0, 0.6)[j])
     tt = np.arange(int(dur * fs)) / fs                    # lead, slightly left, with swells
-    f0 = 440 * 2 ** ((72 - 69) / 12) * (1 + 0.004 * np.sin(2 * np.pi * 5 * tt))
-    lead = np.sin(2 * np.pi * np.cumsum(f0) / fs) * (0.5 + 0.5 * np.sin(2 * np.pi * tt / 4)) ** 2 * 0.15
+    f_lead = 440 * 2 ** ((72 - 69) / 12) * (1 + 0.004 * np.sin(2 * np.pi * 5 * tt))
+    lead = np.sin(2 * np.pi * np.cumsum(f_lead) / fs) * (0.5 + 0.5 * np.sin(2 * np.pi * tt / 4)) ** 2 * 0.15
     add(lead, 0.0, -0.2)
     x = np.stack([L, R]) + rng.standard_normal((2, n)) * 0.003   # unique noise bed: unambiguous alignment
     return (x / np.max(np.abs(x)) * 0.97).astype(np.float32)   # mastered to -0.26 dBFS
 
 
-def loud_master(x, drive_db=12.0, ceil_db=-0.3):
+def loud_master(x: Arr, drive_db: float = 12.0, ceil_db: float = -0.3) -> Arr:
     """The test song mastered loud, as modern pop is: +12 dB into a
     lookahead brick-wall limiter at -0.3 dBFS (crest factor ~9 dB)."""
     from scipy.ndimage import maximum_filter1d
@@ -144,13 +162,13 @@ def loud_master(x, drive_db=12.0, ceil_db=-0.3):
     rel = np.exp(-1 / (0.06 * fs))
     out = np.empty_like(g)
     cur = 1.0
-    for i, v in enumerate(g):
+    for i, v in enumerate(g.tolist()):
         cur = v if v < cur else v + (cur - v) * rel
         out[i] = cur
     return np.clip(x * out, -ceil, ceil).astype(np.float32)
 
 
-def main():
+def main() -> int:
     song = make_song()
     buf = io.BytesIO()
     wavfile.write(buf, FS, song.T)
@@ -159,19 +177,18 @@ def main():
     buf = io.BytesIO()
     wavfile.write(buf, FS, loud.T)
     loud_wav = buf.getvalue()
-    results, done = {}, threading.Event()
+    results, done = Results(), threading.Event()
 
     class H(http.server.SimpleHTTPRequestHandler):
-        extensions_map = {**http.server.SimpleHTTPRequestHandler.extensions_map,
-                          ".js": "text/javascript", ".json": "application/json", ".wav": "audio/wav"}
+        def __init__(self, *a: Any, **k: Any) -> None:
+            self.extensions_map = {**self.extensions_map,
+                                   ".js": "text/javascript", ".json": "application/json", ".wav": "audio/wav"}
+            super().__init__(*a, directory=WEB, **k)           # handles the request
 
-        def __init__(self, *a, **k):
-            super().__init__(*a, directory=WEB, **k)
-
-        def log_message(self, *a):
+        def log_message(self, format: str, *args: Any) -> None:
             pass
 
-        def do_GET(self):
+        def do_GET(self) -> None:
             if self.path.startswith("/_e2e/loud.wav"):
                 return self._send(loud_wav, "audio/wav")
             if self.path.startswith("/_e2e/song.wav"):
@@ -180,22 +197,22 @@ def main():
                 return self._send(HARNESS.encode(), "text/html")
             return super().do_GET()
 
-        def do_POST(self):
+        def do_POST(self) -> None:
             body = self.rfile.read(int(self.headers["Content-Length"]))
             if self.path.startswith("/_e2e/result"):
-                q = dict(p.split("=") for p in self.path.split("?")[1].split("&"))
+                q = dict(kv.split("=", 1) for kv in self.path.split("?")[1].split("&"))
                 n = int(q["n"])
-                results[q["mode"]] = (int(q["fs"]), np.frombuffer(body, "<f4").reshape(2, n).astype(float))
+                results.captures[q["mode"]] = (int(q["fs"]), np.frombuffer(body, "<f4").reshape(2, n).astype(float))
                 if "reduced" in q:
-                    results["guard"] = (int(q["reduced"]), int(q["total"]), float(q["min"]))
+                    results.guard = (int(q["reduced"]), int(q["total"]), float(q["min"]))
             elif self.path.startswith("/_e2e/tracker"):
-                results["tracker"] = json.loads(body)
+                results.tracker = json.loads(body)
             elif self.path.startswith("/_e2e/done"):
-                results["status"] = body.decode()
+                results.status = body.decode()
                 done.set()
             self._send(b"ok", "text/plain")
 
-        def _send(self, data, ctype):
+        def _send(self, data: bytes, ctype: str) -> None:
             self.send_response(200)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
@@ -220,43 +237,46 @@ def main():
     proc.wait()
     srv.shutdown()
     shutil.rmtree(prof, ignore_errors=True)
-    if not ok_run or results.get("status") != "ok":
-        print("browser run failed:", results.get("status", "timeout"))
+    if not ok_run or results.status != "ok":
+        print("browser run failed:", results.status)
         return 1
 
+    cap = results.captures
     if os.environ.get("E2E_DUMP"):
-        np.savez(os.environ["E2E_DUMP"], sp=results["spatial"][1], orig=results["original"][1], song=song)
-    fs, y_sp = results["spatial"]
-    _, y_or = results["original"]
+        np.savez(os.environ["E2E_DUMP"], sp=cap["spatial"][1], orig=cap["original"][1], song=song)
+    fs, y_sp = cap["spatial"]
+    _, y_or = cap["original"]
     x = song.astype(float)
     if fs != FS:
         x = resample_poly(x, fs, FS, axis=1)
     with open(os.path.join(WEB, "profiles", "manifest.json"), encoding="utf-8") as fh:
-        man = json.load(fh)
+        man: dict[str, Any] = json.load(fh)
     ir = load_profile(man, fs, 0)
-    comp = 1 / np.sqrt(man["loudness"][str(fs)]["1.00"])
+    comp = float(1 / np.sqrt(man["loudness"][str(fs)]["1.00"]))
     # references include the reverb tail that keeps sounding after the song ends
     xpad = np.pad(x, ((0, 0), (0, int(2.0 * fs))))
     ref = render(xpad, ir, 1.0, comp)
 
-    def quantum_match(y, r, tol, Q=128):
+    def quantum_match(y: Arr, r: Arr, tol: float, Q: int = 128) -> tuple[int, int, float, int]:
         """Match every 128-sample render quantum of the capture to the reference.
         Headless Chrome has no audio device, so the capture can jump by whole
         render quanta; each quantum is therefore located independently.
         The reference is padded with silence so quanta that straddle the start
         or the end of the song (any output delay) are compared too."""
         r = np.pad(r, ((0, 0), (Q, Q)))
-        rr = r[0] + r[1]
+        rr: Arr = r[0] + r[1]
         n_r = r.shape[1]
 
-        def acquire(s0, B=2048):
+        def acquire(s0: int, B: int = 2048) -> int:
             N = 1 << int(np.ceil(np.log2(n_r + B)))
-            blk = y[0, s0:s0 + B] + y[1, s0:s0 + B]
+            blk: Arr = y[0, s0:s0 + B] + y[1, s0:s0 + B]
             X = np.fft.rfft(rr, N) * np.conj(np.fft.rfft(blk, N))
             c = np.fft.irfft(X / np.maximum(np.abs(X), 1e-20), N)[:n_r - B]
             return int(np.argmax(c)) - s0
 
-        lag, used, matched, err_e, sig_e, lags = None, 0, 0, 0.0, 0.0, set()
+        lag: int | None = None
+        used, matched, err_e, sig_e = 0, 0, 0.0, 0.0
+        lags: set[int] = set()
         steps = np.arange(-400, 401) * Q
         for s0 in range(0, y.shape[1] - Q, Q):
             q = y[:, s0:s0 + Q]
@@ -264,9 +284,9 @@ def main():
                 continue
             used += 1
             hit = None
-            if lag is not None and 0 <= s0 + lag and s0 + lag + Q <= n_r:
-                if np.max(np.abs(q - r[:, s0 + lag:s0 + lag + Q])) <= tol:
-                    hit = lag
+            if (lag is not None and 0 <= s0 + lag and s0 + lag + Q <= n_r
+                    and np.max(np.abs(q - r[:, s0 + lag:s0 + lag + Q])) <= tol):
+                hit = lag
             if hit is None:
                 bases = [lag] if lag is not None else []
                 if s0 + 2048 <= y.shape[1]:
@@ -284,9 +304,9 @@ def main():
                 lags.add(hit)
                 matched += 1
                 d = q - r[:, s0 + hit:s0 + hit + Q]
-                err_e += np.sum(d * d)
-                sig_e += np.sum(q * q)
-        snr = 10 * np.log10(sig_e / max(err_e, 1e-300))
+                err_e += float(np.sum(d * d))
+                sig_e += float(np.sum(q * q))
+        snr = float(10 * np.log10(sig_e / max(err_e, 1e-300)))
         return used, matched, snr, len(lags)
 
     ok = True
@@ -294,10 +314,11 @@ def main():
 
     used, matched, snr, nl = quantum_match(y_or, x, tol=1e-7)
     print(f"ORIGINAL mode : {matched}/{used} render quanta identical to the source file (|err| <= 1e-7)"
-          f"  -> {'bit-transparent' if matched == used else 'NOT transparent'}   [capture position jumps: {nl - 1}]")
+          f"  -> {'bit-transparent' if matched == used else 'NOT transparent'}"
+          f"   [capture position jumps: {nl - 1}]")
     ok &= matched == used
 
-    peak_ref = np.max(np.abs(ref))
+    peak_ref = float(np.max(np.abs(ref)))
     used, matched, snr, nl = quantum_match(y_sp, ref, tol=peak_ref * 1e-4)
     print(f"SPATIAL mode  : {matched}/{used} render quanta match the offline render within -80 dB;"
           f" SNR over them {snr:.1f} dB   [capture position jumps: {nl - 1}]")
@@ -317,38 +338,38 @@ def main():
     lx, ly = st_level(xo, fs), st_level(ys, fs)
     m = min(lx.size, ly.size)
     diff = ly[:m] - lx[:m]
+    lra_in, lra_out = lra(lx[:m]), lra(ly[:m])
     print(f"  dynamics: short-term level tracking sd {np.std(diff):.2f} dB ;"
-          f" LRA (EBU-style 10-95 %) in {np.percentile(lx[:m], 95) - np.percentile(lx[:m], 10):.2f} LU"
-          f" -> out {np.percentile(ly[:m], 95) - np.percentile(ly[:m], 10):.2f} LU")
+          f" LRA (EBU-style 10-95 %) in {lra_in:.2f} LU -> out {lra_out:.2f} LU")
     pk_in, pk_out = np.max(np.abs(xo)), np.max(np.abs(ys))
     print(f"  peaks: in {20 * np.log10(pk_in):+.2f} dBFS -> out {20 * np.log10(pk_out):+.2f} dBFS"
           f" ({'no clipping' if pk_out < 1.0 else 'CLIPS'})")
     ok &= pk_out < 1.0
-    ok &= abs((np.percentile(lx[:m], 95) - np.percentile(lx[:m], 10))
-              - (np.percentile(ly[:m], 95) - np.percentile(ly[:m], 10))) < 1.0
+    ok &= abs(lra_in - lra_out) < 1.0
     # head tracking: a turned head must render exactly the pre-built orientation
-    _, y_yaw = results["yaw30"]
+    _, y_yaw = cap["yaw30"]
     ref30 = render(xpad, load_profile(man, fs, 30), 1.0, comp)
     used, matched, snr, nl = quantum_match(y_yaw, ref30, tol=peak_ref * 1e-4)
     print(f"HEAD TRACKING : yaw +30 deg -> {matched}/{used} render quanta match the +30 deg render;"
           f" SNR {snr:.1f} dB")
     ok &= matched >= 0.9 * used and snr > 80
-    tr = results.get("tracker", {})
+    tr = results.tracker
     print(f"  face tracker (fake camera): model loaded {tr.get('ok')}, states {tr.get('states')}")
     ok &= bool(tr.get("ok"))
 
     # loud master: without the peak guard the spatial output would clip
-    _, y_loud = results["loud"]
+    _, y_loud = cap["loud"]
     xl = loud_master(song).astype(float)
     if fs != FS:
         xl = resample_poly(xl, fs, FS, axis=1)
     unguarded = render(xl, ir, 1.0, comp)
     pk_un = 20 * np.log10(np.max(np.abs(unguarded)))
     pk_br = 20 * np.log10(np.max(np.abs(y_loud)))
-    red, tot, gmin = results.get("guard", (0, 1, 1.0))
-    print(f"LOUD MASTER   : input peak -0.3 dBFS, crest {20 * np.log10(np.max(np.abs(xl)) / np.sqrt(np.mean(xl ** 2))):.1f} dB"
+    red, tot, gmin = results.guard
+    print(f"LOUD MASTER   : input peak -0.3 dBFS, crest {crest(xl):.1f} dB"
           f" -> spatial without guard {pk_un:+.2f} dBFS, browser output {pk_br:+.2f} dBFS;"
-          f" guard active {100 * red / max(tot, 1):.2f} % of the time, deepest {20 * np.log10(max(gmin, 1e-9)):.1f} dB")
+          f" guard active {100 * red / max(tot, 1):.2f} % of the time,"
+          f" deepest {20 * np.log10(max(gmin, 1e-9)):.1f} dB")
     ok &= pk_br <= -1.0 + 0.05 and pk_un > 0.0
     print("\nE2E RESULT:", "PASS" if ok else "FAIL")
     return 0 if ok else 1

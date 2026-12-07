@@ -25,10 +25,16 @@ import subprocess
 import sys
 import tempfile
 import threading
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import unquote
 
 import numpy as np
+from numpy.typing import NDArray
 from scipy.io import wavfile
-from scipy.signal import butter, sosfiltfilt, sosfilt
+from scipy.signal import butter, sosfilt, sosfiltfilt
+
+Arr = NDArray[Any]
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WEB = os.path.join(ROOT, "web")
@@ -39,6 +45,18 @@ CHROME = [
     r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
     "/usr/bin/google-chrome", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
 ]
+MODES = ("still", "move", "fast", "fast+load", "hold", "hrtf", "transport", "transport-raw")
+
+
+@dataclass
+class Results:
+    """What the browser posts back."""
+    captures: dict[str, Arr] = field(default_factory=lambda: dict[str, Arr]())
+    awake: dict[str, int] = field(default_factory=lambda: dict[str, int]())   # slots running at the end
+    settle: tuple[float, float] = (0.0, 0.0)          # 'hold': weights of the 35 / 40 deg slots
+    hid: str = ""                                     # 'hrtf': active set at the end
+    status: str = "timeout"
+
 
 HARNESS = """<!DOCTYPE html><html><body><script type="module">
 import { SpatialEngine } from '/js/engine.js';
@@ -51,9 +69,14 @@ async function run(mode) {
   // recorder on the audio thread (a ScriptProcessor would run on the busy main
   // thread and drop blocks itself, which is not an engine glitch)
   const src = `registerProcessor('rec', class extends AudioWorkletProcessor {
-    process(ins) { const i = ins[0]; if (i.length === 2) this.port.postMessage([i[0].slice(), i[1].slice()]); return true; } });`;
+    process(ins) {
+      const i = ins[0];
+      if (i.length === 2) this.port.postMessage([i[0].slice(), i[1].slice()]);
+      return true;
+    } });`;
   await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
-  const rec = new AudioWorkletNode(ctx, 'rec', { numberOfInputs: 1, numberOfOutputs: 0, channelCount: 2, channelCountMode: 'explicit' });
+  const rec = new AudioWorkletNode(ctx, 'rec',
+    { numberOfInputs: 1, numberOfOutputs: 0, channelCount: 2, channelCountMode: 'explicit' });
   const chunks = [[], []];
   let on = false;
   rec.port.onmessage = (e) => { if (!on) return; chunks[0].push(e.data[0]); chunks[1].push(e.data[1]); };
@@ -84,10 +107,16 @@ async function run(mode) {
   }
   const timer = ['still', 'hrtf', 'transport', 'transport-raw'].includes(mode) ? null : setInterval(() => {
     const t = (performance.now() - t0) / 1000;
-    if (mode === 'hold') { if (t < 3) eng.setYaw(60 * Math.sin(2 * Math.PI * t)); else if (!held) { held = true; eng.setYaw(37); } }
+    if (mode === 'hold') {
+      if (t < 3) eng.setYaw(60 * Math.sin(2 * Math.PI * t));
+      else if (!held) { held = true; eng.setYaw(37); }
+    }
     else if (mode === 'move') eng.setYaw(45 * Math.sin(2 * Math.PI * t / 2.5) + 3 * Math.sin(2 * Math.PI * t * 1.7));
     else eng.setYaw(60 * Math.sin(2 * Math.PI * t * 1.0));             // fast head shake, ~380 deg/s peak
-    if (mode === 'fast+load') { const b = performance.now(); while (performance.now() - b < 10) {} }  // busy main thread
+    if (mode === 'fast+load') {                                         // busy main thread
+      const b = performance.now();
+      while (performance.now() - b < 10) {}
+    }
   }, 1000 / 60);
   await new Promise((r) => audio.addEventListener('ended', r, { once: true }));
   clearInterval(timer);
@@ -105,12 +134,14 @@ async function run(mode) {
   await post(`/_g/result?mode=${mode}&fs=${ctx.sampleRate}&n=${n}${settle}${hid}${awake}`, out.buffer);
   await ctx.close();
 }
-try { for (const m of ['still', 'move', 'fast', 'fast+load', 'hold', 'hrtf', 'transport', 'transport-raw']) await run(m); await post('/_g/done', 'ok'); }
-catch (e) { await post('/_g/done', 'ERR ' + e); }
+try {
+  for (const m of ['still', 'move', 'fast', 'fast+load', 'hold', 'hrtf', 'transport', 'transport-raw']) await run(m);
+  await post('/_g/done', 'ok');
+} catch (e) { await post('/_g/done', 'ERR ' + e); }
 </script></body></html>"""
 
 
-def make_signal():
+def make_signal() -> Arr:
     rng = np.random.default_rng(5)
     n = int(FS * DUR)
     t = np.arange(n) / FS
@@ -124,47 +155,45 @@ def make_signal():
     return (x * fade / np.max(np.abs(x)) * 0.8).astype(np.float32)
 
 
-def main():
+def main() -> int:
     sig = make_signal()
     buf = io.BytesIO()
     wavfile.write(buf, FS, sig.T)
     song = buf.getvalue()
-    results, done = {}, threading.Event()
+    results, done = Results(), threading.Event()
 
     class H(http.server.SimpleHTTPRequestHandler):
-        extensions_map = {**http.server.SimpleHTTPRequestHandler.extensions_map,
-                          ".js": "text/javascript", ".json": "application/json", ".wav": "audio/wav"}
+        def __init__(self, *a: Any, **k: Any) -> None:
+            self.extensions_map = {**self.extensions_map,
+                                   ".js": "text/javascript", ".json": "application/json", ".wav": "audio/wav"}
+            super().__init__(*a, directory=WEB, **k)           # handles the request
 
-        def __init__(self, *a, **k):
-            super().__init__(*a, directory=WEB, **k)
-
-        def log_message(self, *a):
+        def log_message(self, format: str, *args: Any) -> None:
             pass
 
-        def do_GET(self):
+        def do_GET(self) -> None:
             if self.path.startswith("/_g/song.wav"):
                 return self._send(song, "audio/wav")
             if self.path.startswith("/_g.html"):
                 return self._send(HARNESS.encode(), "text/html")
             return super().do_GET()
 
-        def do_POST(self):
+        def do_POST(self) -> None:
             body = self.rfile.read(int(self.headers["Content-Length"]))
             if self.path.startswith("/_g/result"):
-                from urllib.parse import unquote
-                q = dict(p.split("=") for p in unquote(self.path.split("?")[1]).split("&"))
+                q = dict(kv.split("=", 1) for kv in unquote(self.path.split("?")[1]).split("&"))
                 if "hid" in q:
-                    results["hid"] = q["hid"]
+                    results.hid = q["hid"]
                 if "w35" in q:
-                    results["settle"] = (float(q["w35"]), float(q["w40"]))
-                results.setdefault("awake", {})[q["mode"]] = int(q.get("awake", -1))
-                results[q["mode"]] = np.frombuffer(body, "<f4").reshape(2, int(q["n"])).astype(float)
+                    results.settle = (float(q["w35"]), float(q["w40"]))
+                results.awake[q["mode"]] = int(q.get("awake", -1))
+                results.captures[q["mode"]] = np.frombuffer(body, "<f4").reshape(2, int(q["n"])).astype(float)
             elif self.path.startswith("/_g/done"):
-                results["status"] = body.decode()
+                results.status = body.decode()
                 done.set()
             self._send(b"ok", "text/plain")
 
-        def _send(self, data, ctype):
+        def _send(self, data: bytes, ctype: str) -> None:
             self.send_response(200)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
@@ -174,6 +203,9 @@ def main():
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     exe = next((c for c in CHROME if os.path.exists(c)), None)
+    if not exe:
+        print("no Chrome/Edge found")
+        return 2
     prof = tempfile.mkdtemp(prefix="spatial-glitch-")
     proc = subprocess.Popen([exe, "--headless=new", "--disable-gpu", "--autoplay-policy=no-user-gesture-required",
                              f"--user-data-dir={prof}", f"http://127.0.0.1:{srv.server_address[1]}/_g.html"],
@@ -183,14 +215,14 @@ def main():
     proc.wait()
     srv.shutdown()
     shutil.rmtree(prof, ignore_errors=True)
-    if not ok_run or results.get("status") != "ok":
-        print("browser run failed:", results.get("status", "timeout"))
+    if not ok_run or results.status != "ok":
+        print("browser run failed:", results.status)
         return 1
 
     hp = butter(8, 12000, btype="high", fs=FS, output="sos")
     ok = True
-    for mode in ("still", "move", "fast", "fast+load", "hold", "hrtf", "transport", "transport-raw"):
-        y = results[mode]
+    for mode in MODES:
+        y = results.captures[mode]
         keep = np.max(np.abs(y), axis=0) > 1e-4
         y = y[:, np.argmax(keep):len(keep) - np.argmax(keep[::-1])]     # trim leading/trailing silence
         h = sosfilt(hp, y, axis=1)
@@ -206,18 +238,18 @@ def main():
             print("           (same actions without fades, for comparison only)")
         else:
             ok &= clicks == 0
-    w35, w40 = results["settle"]
+    w35, w40 = results.settle
     settled = abs(w35 - 0.6) < 1e-3 and abs(w40 - 0.4) < 1e-3
     print(f"\nhold: after a fast turn, head held at +37 deg -> weights 35 deg {w35:.3f},"
           f" 40 deg {w40:.3f} (expected 0.600 / 0.400): {'settled' if settled else 'NOT settled'}")
     ok &= settled
-    aw = results["awake"]
+    aw = results.awake
     lean = aw.get("still") == 1 and aw.get("hold") == 2
     print(f"idle slots asleep: still head -> {aw.get('still')} of 8 slots running (expected 1),"
           f" held at +37 deg -> {aw.get('hold')} (expected 2)")
     ok &= lean
-    switched = results.get("hid") == "ku100"
-    print(f"hrtf: switched while playing -> active set at the end: {results.get('hid')} (expected ku100)")
+    switched = results.hid == "ku100"
+    print(f"hrtf: switched while playing -> active set at the end: {results.hid} (expected ku100)")
     ok &= switched
     print("\nGLITCH TEST:", "PASS" if ok else "FAIL")
     return 0 if ok else 1
