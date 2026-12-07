@@ -14,6 +14,8 @@ Signal model (all linear & time-invariant, so it folds into 4 IRs/component):
       -> static upmix to side / rear / height "envelopment" speakers
          (L - kR matrix, delayed, velvet-noise decorrelated)
       -> binaural diffuse late tail (per-octave RT60, diffuse-field coherence)
+      -> bass bypass: below 80 Hz the original L/R go straight to the ears
+         (LR4 crossover, time-aligned with the direct sound)
       -> neutrality EQ: M/S shuffler (separate minimum-phase 1/3-oct inverse
          of the mid and side paths) so the original timbre is preserved for
          centre and wide content alike, plus spectral balancing of the room.
@@ -95,6 +97,17 @@ def hp_mag(f, fc, order=1):
 def lp_mag(f, fc, order=1):
     r = (f / fc) ** 2
     return (1.0 / (1.0 + r)) ** (0.5 * order)
+
+
+def lr4(f, fc):
+    """Linkwitz-Riley 4th-order crossover (complex low-pass, high-pass).
+    LP + HP is an all-pass: flat magnitude, so the two bands rejoin cleanly."""
+    s = 1j * f / fc
+    den = s * s + np.sqrt(2) * s + 1
+    return (1 / den) ** 2, (s * s / den) ** 2
+
+
+BASS_FC = 80.0     # Hz: below this the original passes straight through
 
 
 EARS = {0: np.array([0.0, 1.0, 0.0]), 1: np.array([0.0, -1.0, 0.0])}  # 0=left, 1=right
@@ -547,6 +560,37 @@ def build(p, fs):
 
     D0s, N0s, Ts = shuffle(D0), shuffle(N0), shuffle(T)
 
+    # ---- bass bypass: below BASS_FC the original stereo goes straight to the
+    # ears (L -> left, R -> right, no crossfeed, no room), above it the space.
+    # Direction cannot be heard down there, and leaving it untouched keeps
+    # the bass exactly as mastered: full level for one-sided low end, no room
+    # modes smearing kick and bass. The bypass is delayed by the low-frequency
+    # delay of the direct sound so both bands meet in phase (LR4: all-pass sum).
+    LP4, HP4 = lr4(f, BASS_FC)
+    w = 2 * np.pi * np.maximum(f, 1e-9)
+    # bypass delay: the (causal) delay that makes the two bands rejoin
+    # flattest for centre content, searched on a quarter-sample grid
+    xb = (f >= 30) & (f <= 250)
+    mids = [D0s[0][e][xb] + D0s[1][e][xb] for e in (0, 1)]
+    ref_db = [20 * np.log10(np.abs(m)) for m in mids]       # magnitude without the split
+
+    def ripple(d):
+        byp = LP4[xb] * np.exp(-1j * w[xb] * d)
+        return sum(np.mean((20 * np.log10(np.abs(byp + HP4[xb] * m) + 1e-12) - r) ** 2)
+                   for m, r in zip(mids, ref_db))
+    grid = np.arange(0, 0.010, 0.25 / fs)
+    d_bass = float(grid[np.argmin([ripple(d) for d in grid])])
+    BYPASS = LP4 * np.exp(-1j * w * d_bass)
+
+    def split(X, direct):
+        out = [[X[i][e] * HP4 for e in (0, 1)] for i in (0, 1)]
+        if direct:
+            out[0][0] = out[0][0] + BYPASS
+            out[1][1] = out[1][1] + BYPASS
+        return out
+
+    D0s, N0s, Ts = split(D0s, True), split(N0s, False), split(Ts, False)
+
     # ---- spectral balance of the space + wet/dry ratio (reference orientation)
     shape = hp_mag(f, 130.0, 4) ** 2 * 10 ** (shelf_db(f, 6000.0, -2.5) / 10)
     S0 = add(N0s, Ts)
@@ -576,7 +620,7 @@ def build(p, fs):
             Dy, Ny = D0s, N0s
         else:
             Dy, Ny, _, _ = geometry(p, f, fs, float(yaw))
-            Dy, Ny = shuffle(Dy), shuffle(Ny)
+            Dy, Ny = split(shuffle(Dy), True), split(shuffle(Ny), False)
         Ny = scale(Ny, SP)
         for comp in (Dy, Ny):
             full = [np.fft.irfft(comp[i][e], n) for i in (0, 1) for e in (0, 1)]

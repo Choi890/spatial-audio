@@ -45,7 +45,7 @@ import { SpatialEngine } from '/js/engine.js';
 import { HeadTracker } from '/js/headtrack.js';
 const post = (path, body) => fetch(path, { method: 'POST', body });
 async function run(mode) {
-  const audio = new Audio('/_e2e/song.wav');
+  const audio = new Audio(mode === 'loud' ? '/_e2e/loud.wav' : '/_e2e/song.wav');
   const eng = new SpatialEngine(audio);
   eng.spatial = mode !== 'original';
   const info = await eng.init();
@@ -67,7 +67,9 @@ async function run(mode) {
   const out = new Float32Array(2 * n);
   let o = 0; for (const a of chunks[0]) { out.set(a, o); o += a.length; }
   for (const a of chunks[1]) { out.set(a, o); o += a.length; }
-  await post(`/_e2e/result?mode=${mode}&fs=${ctx.sampleRate}&n=${n}`, out.buffer);
+  const g = mode === 'loud' ? await eng.guardStats() : null;
+  const gq = g ? `&reduced=${g.reduced}&total=${g.total}&min=${g.minGain}` : '';
+  await post(`/_e2e/result?mode=${mode}&fs=${ctx.sampleRate}&n=${n}${gq}`, out.buffer);
   await ctx.close();
 }
 async function tracking() {
@@ -79,7 +81,7 @@ async function tracking() {
   t.stop();
   await post('/_e2e/tracker', JSON.stringify({ ok, states }));
 }
-try { await run('spatial'); await run('original'); await run('yaw30'); await tracking(); await post('/_e2e/done', 'ok'); }
+try { await run('spatial'); await run('original'); await run('yaw30'); await run('loud'); await tracking(); await post('/_e2e/done', 'ok'); }
 catch (e) { await post('/_e2e/done', 'ERR ' + e); }
 </script></body></html>"""
 
@@ -129,11 +131,34 @@ def make_song(fs=FS, dur=DUR, seed=3):
     return (x / np.max(np.abs(x)) * 0.97).astype(np.float32)   # mastered to -0.26 dBFS
 
 
+def loud_master(x, drive_db=12.0, ceil_db=-0.3):
+    """The test song mastered loud, as modern pop is: +12 dB into a
+    lookahead brick-wall limiter at -0.3 dBFS (crest factor ~9 dB)."""
+    from scipy.ndimage import maximum_filter1d
+    fs = FS
+    ceil = 10 ** (ceil_db / 20)
+    x = x.astype(float) * 10 ** (drive_db / 20)
+    la = int(0.005 * fs)
+    env = maximum_filter1d(np.max(np.abs(x), axis=0), 2 * la + 1)
+    g = np.minimum(1, ceil / np.maximum(env, 1e-9))
+    rel = np.exp(-1 / (0.06 * fs))
+    out = np.empty_like(g)
+    cur = 1.0
+    for i, v in enumerate(g):
+        cur = v if v < cur else v + (cur - v) * rel
+        out[i] = cur
+    return np.clip(x * out, -ceil, ceil).astype(np.float32)
+
+
 def main():
     song = make_song()
     buf = io.BytesIO()
     wavfile.write(buf, FS, song.T)
     song_wav = buf.getvalue()
+    loud = loud_master(song)
+    buf = io.BytesIO()
+    wavfile.write(buf, FS, loud.T)
+    loud_wav = buf.getvalue()
     results, done = {}, threading.Event()
 
     class H(http.server.SimpleHTTPRequestHandler):
@@ -147,6 +172,8 @@ def main():
             pass
 
         def do_GET(self):
+            if self.path.startswith("/_e2e/loud.wav"):
+                return self._send(loud_wav, "audio/wav")
             if self.path.startswith("/_e2e/song.wav"):
                 return self._send(song_wav, "audio/wav")
             if self.path.startswith("/_e2e.html"):
@@ -159,6 +186,8 @@ def main():
                 q = dict(p.split("=") for p in self.path.split("?")[1].split("&"))
                 n = int(q["n"])
                 results[q["mode"]] = (int(q["fs"]), np.frombuffer(body, "<f4").reshape(2, n).astype(float))
+                if "reduced" in q:
+                    results["guard"] = (int(q["reduced"]), int(q["total"]), float(q["min"]))
             elif self.path.startswith("/_e2e/tracker"):
                 results["tracker"] = json.loads(body)
             elif self.path.startswith("/_e2e/done"):
@@ -186,7 +215,7 @@ def main():
                              "--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream",
                              f"--user-data-dir={prof}", f"http://127.0.0.1:{port}/_e2e.html"],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    ok_run = done.wait(timeout=150)
+    ok_run = done.wait(timeout=300)
     proc.kill()
     proc.wait()
     srv.shutdown()
@@ -213,7 +242,10 @@ def main():
     def quantum_match(y, r, tol, Q=128):
         """Match every 128-sample render quantum of the capture to the reference.
         Headless Chrome has no audio device, so the capture can jump by whole
-        render quanta; each quantum is therefore located independently."""
+        render quanta; each quantum is therefore located independently.
+        The reference is padded with silence so quanta that straddle the start
+        or the end of the song (any output delay) are compared too."""
+        r = np.pad(r, ((0, 0), (Q, Q)))
         rr = r[0] + r[1]
         n_r = r.shape[1]
 
@@ -304,6 +336,20 @@ def main():
     tr = results.get("tracker", {})
     print(f"  face tracker (fake camera): model loaded {tr.get('ok')}, states {tr.get('states')}")
     ok &= bool(tr.get("ok"))
+
+    # loud master: without the peak guard the spatial output would clip
+    _, y_loud = results["loud"]
+    xl = loud_master(song).astype(float)
+    if fs != FS:
+        xl = resample_poly(xl, fs, FS, axis=1)
+    unguarded = render(xl, ir, 1.0, comp)
+    pk_un = 20 * np.log10(np.max(np.abs(unguarded)))
+    pk_br = 20 * np.log10(np.max(np.abs(y_loud)))
+    red, tot, gmin = results.get("guard", (0, 1, 1.0))
+    print(f"LOUD MASTER   : input peak -0.3 dBFS, crest {20 * np.log10(np.max(np.abs(xl)) / np.sqrt(np.mean(xl ** 2))):.1f} dB"
+          f" -> spatial without guard {pk_un:+.2f} dBFS, browser output {pk_br:+.2f} dBFS;"
+          f" guard active {100 * red / max(tot, 1):.2f} % of the time, deepest {20 * np.log10(max(gmin, 1e-9)):.1f} dB")
+    ok &= pk_br <= -1.0 + 0.05 and pk_un > 0.0
     print("\nE2E RESULT:", "PASS" if ok else "FAIL")
     return 0 if ok else 1
 

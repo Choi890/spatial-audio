@@ -10,7 +10,8 @@
     "verify": "python tools/verify.py",
     "test:e2e": "python tools/e2e.py",
     "test:headtrack": "node tests/headtrack.test.mjs",
-    "test:glitch": "python tools/glitch_test.py"
+    "test:glitch": "python tools/glitch_test.py",
+    "test:limiter": "node tests/limiter.test.mjs"
   },
   "engines": {
     "node": ">=18"

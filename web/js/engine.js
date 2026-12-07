@@ -18,12 +18,18 @@
 // shared. No compressor, limiter or level-dependent gain anywhere: every
 // gain is static, so the dynamics of the original are untouched. `comp` is a
 // fixed loudness match from the manifest, so A/B comparison is fair.
+// The only exception is a peak guard on the spatial path (limiter-worklet.js):
+// its gain is exactly 1 unless a sample would exceed -1 dBFS, which only
+// very loud masters reach after spatial filtering; it prevents clipping.
 import { parseWavF32 } from './wav.js';
 
 const SUPPORTED = [44100, 48000];
 const FADE = 0.025;      // s, click-free switching
 const YAW_TC = 0.008;    // s, smoothing of head-orientation cross-fades
 const SLOTS = 8;         // always-connected orientation slots (no re-wiring while playing)
+const LOOKAHEAD = 0.0015;  // s, peak guard lookahead (also applied to the original)
+const CEILING = 10 ** (-1 / 20);   // peak guard ceiling, -1 dBFS
+const RELEASE = 20;      // dB/s, peak guard recovery (back to exactly 0 dB, i.e. off)
 const SWAP_AFTER = 0.1;  // s a slot must be silent before its response is swapped
 
 export class SpatialEngine {
@@ -95,8 +101,27 @@ export class SpatialEngine {
     this.direct.connect(this.comp);
     this.space.connect(this.comp);
     this.comp.connect(this.wet);
-    this.wet.connect(this.out);
-    this.dry.connect(this.out);
+    // output stage on the audio thread: peak guard for the spatial path, the
+    // same delay (and nothing else) for the original, so A/B stays aligned
+    // and the original stays bit-exact
+    this.lookahead = 0;
+    try {
+      await ctx.audioWorklet.addModule(new URL('./limiter-worklet.js', import.meta.url));
+      this.lookahead = Math.round(LOOKAHEAD * fs);
+      this.stage = new AudioWorkletNode(ctx, 'spatial-out', {
+        numberOfInputs: 2, numberOfOutputs: 1, outputChannelCount: [2],
+        channelCount: 2, channelCountMode: 'explicit', channelInterpretation: 'speakers',
+        processorOptions: { lookahead: this.lookahead, ceiling: CEILING, releaseDbPerS: RELEASE },
+      });
+      this.wet.connect(this.stage, 0, 0);
+      this.dry.connect(this.stage, 0, 1);
+      this.stage.connect(this.out);
+    } catch (err) {
+      console.warn('peak guard unavailable, spatial peaks are not protected', err);
+      this.stage = null;
+      this.wet.connect(this.out);
+      this.dry.connect(this.out);
+    }
     this.out.connect(ctx.destination);
 
     return this.#info();
@@ -292,7 +317,16 @@ export class SpatialEngine {
   /** Seconds from a head-orientation update to hearing it (output buffer + cross-fade). */
   get headDelay() {
     if (!this.ctx) return 0;
-    return (this.ctx.baseLatency || 0) + (this.ctx.outputLatency || 0) + YAW_TC;
+    return (this.ctx.baseLatency || 0) + (this.ctx.outputLatency || 0) + YAW_TC + this.lookahead / this.ctx.sampleRate;
+  }
+
+  /** Peak-guard activity since start: { reduced (samples), minGain, total (samples) }. */
+  guardStats() {
+    if (!this.stage) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      this.stage.port.onmessage = (e) => resolve(e.data);
+      this.stage.port.postMessage('stats');
+    });
   }
 
   /** Head orientation in degrees, + = turned left. The stage stays fixed in the room. */

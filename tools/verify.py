@@ -176,6 +176,19 @@ def check(man):
     if not 200 <= itd_lf <= 550:
         print("  !! front stage ITD out of range")
         ok = False
+    # bass bypass: one-sided low end must keep its level (no crossfeed loss)
+    nb = 1 << 16
+    fb = np.fft.rfftfreq(nb, 1 / fs)
+    H = [np.fft.rfft(ir[k] + ir[4 + k], nb) for k in range(4)]     # LL LR RL RR, amount 100 %
+    lo = (fb >= 25) & (fb <= 60)
+    lvl = lambda h: 10 * np.log10(np.mean(np.abs(h[lo]) ** 2))
+    side_db = lvl(H[0])                                              # L only -> left ear
+    cent_db = lvl(H[0] + H[2])          # same bass on both channels -> left ear (original: equal)
+    print(f"  sub-bass 25-60 Hz at the ear: one-sided {side_db:+.2f} dB, centre {cent_db:+.2f} dB"
+          f" (difference {side_db - cent_db:+.2f} dB; crossfeed into the other ear {lvl(H[1]) - side_db:+.1f} dB)")
+    if abs(side_db - cent_db) > 1.0:
+        print("  !! one-sided bass loses level")
+        ok = False
     e_dir = np.sum(ir[0:4] ** 2)
     e_sp = np.sum(ir[4:8] ** 2)
     print(f"  direct-to-space energy ratio {10 * np.log10(e_dir / e_sp):+.1f} dB")
