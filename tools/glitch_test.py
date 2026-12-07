@@ -3,8 +3,10 @@ Click / dropout test for head tracking, in headless Chrome.
 
 Scenarios: still, slow movement, a fast head shake (~380 deg/s), the same
 with a busy main thread, a fast turn followed by a held head (the engine
-must settle on the held direction without further updates), and switching
-the measured head (HRTF) twice while playing.
+must settle on the held direction without further updates), switching
+the measured head (HRTF) twice while playing, and pause / resume / seeking
+as the app does them: fade out, hold the output shut, open it once the
+stream runs cleanly (plus the same without, for comparison).
 
 A band-limited test signal (all content < 4 kHz) is played through the real
 engine while the head yaw is swept continuously (+-45 deg, 60 updates/s, as a
@@ -65,7 +67,22 @@ async function run(mode) {
     setTimeout(() => eng.setHrtf('h003'), 3000);
     setTimeout(() => eng.setHrtf('ku100'), 6500);
   }
-  const timer = mode === 'still' || mode === 'hrtf' ? null : setInterval(() => {
+  if (mode.startsWith('transport')) {   // pause, resume and two jumps, as the app does them
+    const soft = mode === 'transport';
+    const wait = (sec) => new Promise((r) => setTimeout(r, sec * 1000));
+    const seek = async (t) => {
+      if (soft) { await eng.fadeOut(); await eng.hold(); }
+      audio.currentTime = t;
+      if (soft) eng.open();
+    };
+    (async () => {
+      await wait(2); if (soft) await eng.fadeOut(); audio.pause();
+      await wait(1); if (soft) await eng.hold(); await audio.play(); if (soft) eng.open();
+      await wait(1.5); await seek(audio.currentTime + 2);
+      await wait(1.5); await seek(Math.max(0, audio.currentTime - 3));
+    })();
+  }
+  const timer = ['still', 'hrtf', 'transport', 'transport-raw'].includes(mode) ? null : setInterval(() => {
     const t = (performance.now() - t0) / 1000;
     if (mode === 'hold') { if (t < 3) eng.setYaw(60 * Math.sin(2 * Math.PI * t)); else if (!held) { held = true; eng.setYaw(37); } }
     else if (mode === 'move') eng.setYaw(45 * Math.sin(2 * Math.PI * t / 2.5) + 3 * Math.sin(2 * Math.PI * t * 1.7));
@@ -78,16 +95,17 @@ async function run(mode) {
   const w = new Map(eng.slots.map((s) => [eng.yaws[s.set], s.target]));
   const hid = mode === 'hrtf' ? `&hid=${eng.set.id}` : '';
   const settle = mode === 'hold' ? `&w35=${(w.get(35) || 0).toFixed(3)}&w40=${(w.get(40) || 0).toFixed(3)}` : '';
+  const awake = `&awake=${eng.slots.filter((s) => s.awake).length}`;
   await new Promise((r) => setTimeout(r, 300));   // let queued blocks arrive
   on = false;
   const n = chunks[0].reduce((s, a) => s + a.length, 0);
   const out = new Float32Array(2 * n);
   let o = 0; for (const a of chunks[0]) { out.set(a, o); o += a.length; }
   for (const a of chunks[1]) { out.set(a, o); o += a.length; }
-  await post(`/_g/result?mode=${mode}&fs=${ctx.sampleRate}&n=${n}${settle}${hid}`, out.buffer);
+  await post(`/_g/result?mode=${mode}&fs=${ctx.sampleRate}&n=${n}${settle}${hid}${awake}`, out.buffer);
   await ctx.close();
 }
-try { for (const m of ['still', 'move', 'fast', 'fast+load', 'hold', 'hrtf']) await run(m); await post('/_g/done', 'ok'); }
+try { for (const m of ['still', 'move', 'fast', 'fast+load', 'hold', 'hrtf', 'transport', 'transport-raw']) await run(m); await post('/_g/done', 'ok'); }
 catch (e) { await post('/_g/done', 'ERR ' + e); }
 </script></body></html>"""
 
@@ -139,6 +157,7 @@ def main():
                     results["hid"] = q["hid"]
                 if "w35" in q:
                     results["settle"] = (float(q["w35"]), float(q["w40"]))
+                results.setdefault("awake", {})[q["mode"]] = int(q.get("awake", -1))
                 results[q["mode"]] = np.frombuffer(body, "<f4").reshape(2, int(q["n"])).astype(float)
             elif self.path.startswith("/_g/done"):
                 results["status"] = body.decode()
@@ -159,7 +178,7 @@ def main():
     proc = subprocess.Popen([exe, "--headless=new", "--disable-gpu", "--autoplay-policy=no-user-gesture-required",
                              f"--user-data-dir={prof}", f"http://127.0.0.1:{srv.server_address[1]}/_g.html"],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    ok_run = done.wait(timeout=240)
+    ok_run = done.wait(timeout=420)
     proc.kill()
     proc.wait()
     srv.shutdown()
@@ -170,7 +189,7 @@ def main():
 
     hp = butter(8, 12000, btype="high", fs=FS, output="sos")
     ok = True
-    for mode in ("still", "move", "fast", "fast+load", "hold", "hrtf"):
+    for mode in ("still", "move", "fast", "fast+load", "hold", "hrtf", "transport", "transport-raw"):
         y = results[mode]
         keep = np.max(np.abs(y), axis=0) > 1e-4
         y = y[:, np.argmax(keep):len(keep) - np.argmax(keep[::-1])]     # trim leading/trailing silence
@@ -183,12 +202,20 @@ def main():
         clicks = int(np.sum(ratio_db > -60))
         print(f"{mode:9s}: {nq} render quanta, worst HF burst {ratio_db.max():6.1f} dB re signal,"
               f" quanta with clicks (> -60 dB): {clicks}")
-        ok &= clicks == 0
+        if mode == "transport-raw":
+            print("           (same actions without fades, for comparison only)")
+        else:
+            ok &= clicks == 0
     w35, w40 = results["settle"]
     settled = abs(w35 - 0.6) < 1e-3 and abs(w40 - 0.4) < 1e-3
     print(f"\nhold: after a fast turn, head held at +37 deg -> weights 35 deg {w35:.3f},"
           f" 40 deg {w40:.3f} (expected 0.600 / 0.400): {'settled' if settled else 'NOT settled'}")
     ok &= settled
+    aw = results["awake"]
+    lean = aw.get("still") == 1 and aw.get("hold") == 2
+    print(f"idle slots asleep: still head -> {aw.get('still')} of 8 slots running (expected 1),"
+          f" held at +37 deg -> {aw.get('hold')} (expected 2)")
+    ok &= lean
     switched = results.get("hid") == "ku100"
     print(f"hrtf: switched while playing -> active set at the end: {results.get('hid')} (expected ku100)")
     ok &= switched

@@ -3,6 +3,13 @@
 // input 0: the spatial (wet) signal  -> peak safety limiter
 // input 1: the original (dry) signal -> the same delay, nothing else
 //
+// Transport gate: 'hold' shuts the output at once (the main thread has
+// already faded it out), 'open' brings it back with a short raised-cosine
+// ramp. A media element does not start, resume or jump cleanly: for the
+// first output callbacks after play() or a seek it delivers fragments with
+// hard edges between them. The output stays shut until that has passed.
+// Never held longer than `gateTimeout`. Open, the gate is exactly 1.
+//
 // The limiter is a guard, not a dynamics processor: its gain is exactly 1
 // unless a sample would exceed the ceiling. Filtering a loud, brick-wall
 // limited master through a room and HRTFs can bring back peaks that the
@@ -35,8 +42,18 @@ class SpatialOut extends AudioWorkletProcessor {
     this.rel = 1;
     this.box = new Float64Array(L).fill(1); this.sum = L; this.ones = L;
     this.stats = { reduced: 0, minGain: 1, total: 0 };
+    // transport gate: 0 open, 1 held shut, 2 ramping up
+    this.gs = 0; this.gate = 1; this.waited = 0; this.ramp = 0;
+    this.R = Math.round((o.gateRamp || 0.012) * sampleRate);
+    this.T = Math.round((o.gateTimeout || 1.5) * sampleRate);
     this.port.onmessage = (e) => {
-      if (e.data === 'stats') this.port.postMessage({ ...this.stats });
+      if (e.data === 'stats') this.port.postMessage({ stats: { ...this.stats } });
+      else if (e.data === 'hold') {
+        this.gs = 1; this.gate = 0; this.waited = 0;
+        this.port.postMessage({ held: true });
+      } else if (e.data === 'open' && this.gs === 1) {
+        this.gs = 2; this.ramp = 0;
+      }
     };
   }
 
@@ -76,13 +93,23 @@ class SpatialOut extends AudioWorkletProcessor {
       this.dl[p] = sl; this.dr[p] = sr;
       this.ol[p] = xl ? xl[i] : 0; this.or[p] = xr ? xr[i] : 0;
       this.pos = p + 1 === L ? 0 : p + 1;
-      yl[i] = dwl * g + dxl;
-      if (yr !== yl) yr[i] = dwr * g + dxr;
+      const gate = this.gs === 0 ? 1 : this.#gateStep();
+      yl[i] = (dwl * g + dxl) * gate;
+      if (yr !== yl) yr[i] = (dwr * g + dxr) * gate;
 
       if (g < 1) { this.stats.reduced++; if (g < this.stats.minGain) this.stats.minGain = g; }
     }
     this.stats.total += frames;
     return true;
+  }
+
+  #gateStep() {
+    if (this.gs === 1 && ++this.waited >= this.T) { this.gs = 2; this.ramp = 0; }
+    if (this.gs === 2) {
+      if (++this.ramp >= this.R) { this.gs = 0; this.gate = 1; }
+      else this.gate = 0.5 - 0.5 * Math.cos(Math.PI * this.ramp / this.R);
+    }
+    return this.gate;
   }
 }
 

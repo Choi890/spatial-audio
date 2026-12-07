@@ -61,8 +61,9 @@ function addFiles(list) {
   if (state.index < 0 || audio.paused) load(first, true);
 }
 
-function load(i, autoplay) {
+async function load(i, autoplay) {
   if (i < 0 || i >= state.tracks.length) return;
+  await engine.fadeOut();                    // no click when a playing track is cut
   const prev = state.tracks[state.index];
   if (prev && prev.url && state.index !== i) { URL.revokeObjectURL(prev.url); prev.url = null; }
   state.index = i;
@@ -98,19 +99,39 @@ function renderQueue() {
 }
 
 // ---------------------------------------------------------------- transport
+let transportOp = 0;                         // latest play/pause request wins
 async function play() {
+  transportOp++;
   try {
     await ensureEngine();
     await engine.resume();
+    if (!audio.paused) { engine.fadeIn(); return; }   // pressed again during the pause fade
+    await engine.hold();                     // silent until the stream runs cleanly
     await audio.play();
+    engine.open();
   } catch (err) {
+    engine.fadeIn();
     if (err && err.name !== 'AbortError') console.error(err);
   }
 }
-const toggle = () => (audio.paused ? play() : audio.pause());
+async function pause() {
+  const op = ++transportOp;
+  await engine.fadeOut();
+  if (op === transportOp) audio.pause();       // not if play was pressed meanwhile
+}
+// jump without a click: fade out, hold the output shut while the stream is
+// spliced, open again once the new position plays cleanly
+async function seekTo(t) {
+  if (audio.paused) { audio.currentTime = t; return; }
+  await engine.fadeOut();
+  await engine.hold();
+  audio.currentTime = t;
+  engine.open();
+}
+const toggle = () => (audio.paused ? play() : pause());
 
 ui.play.addEventListener('click', toggle);
-ui.prev.addEventListener('click', () => (audio.currentTime > 3 ? (audio.currentTime = 0) : load(state.index - 1, true)));
+ui.prev.addEventListener('click', () => (audio.currentTime > 3 ? seekTo(0) : load(state.index - 1, true)));
 ui.next.addEventListener('click', () => load(state.index + 1, true));
 audio.addEventListener('play', () => ui.app.classList.add('playing'));
 audio.addEventListener('pause', () => ui.app.classList.remove('playing'));
@@ -143,7 +164,7 @@ ui.seek.addEventListener('input', () => {
   ui.cur.textContent = fmt((ui.seek.value / 1000) * (audio.duration || 0));
 });
 ui.seek.addEventListener('change', () => {
-  if (audio.duration) audio.currentTime = (ui.seek.value / 1000) * audio.duration;
+  if (audio.duration) seekTo((ui.seek.value / 1000) * audio.duration);
   state.seeking = false;
 });
 
@@ -261,12 +282,12 @@ window.addEventListener('keydown', (e) => {
   else if (e.code === 'KeyB') setSpatial(!engine.spatial);
   else if (e.code === 'KeyH') toggleTracking();
   else if (e.code === 'KeyC' && tracker.running) tracker.recenter();
-  else if (e.code === 'ArrowRight' && e.target === document.body) audio.currentTime = Math.min(audio.duration || 0, audio.currentTime + 5);
-  else if (e.code === 'ArrowLeft' && e.target === document.body) audio.currentTime = Math.max(0, audio.currentTime - 5);
+  else if (e.code === 'ArrowRight' && e.target === document.body) seekTo(Math.min(audio.duration || 0, audio.currentTime + 5));
+  else if (e.code === 'ArrowLeft' && e.target === document.body) seekTo(Math.max(0, audio.currentTime - 5));
 });
 if ('mediaSession' in navigator) {
   navigator.mediaSession.setActionHandler('play', play);
-  navigator.mediaSession.setActionHandler('pause', () => audio.pause());
+  navigator.mediaSession.setActionHandler('pause', () => pause());
   navigator.mediaSession.setActionHandler('previoustrack', () => load(state.index - 1, true));
   navigator.mediaSession.setActionHandler('nexttrack', () => load(state.index + 1, true));
 }
