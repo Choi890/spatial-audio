@@ -29,6 +29,8 @@ LFS 없이 받으면 프로필 대신 작은 안내 파일만 생깁니다. 이�
 | H | 머리 추적 켜기/끄기 (웹캠) |
 | C | 지금 보는 방향을 정면으로 재설정 |
 
+키보드 미디어 키, 블루투스 헤드폰 버튼, Windows 미디어 팝업에서도 재생·일시정지·이전/다음 곡과 **위치 이동**이 됩니다. 앱이 재생 위치를 OS에 알려 주므로 OS 쪽 진행 막대도 함께 움직입니다. 진행 막대를 끌거나 ← → 키를 누르고 있으면 이동 요청이 연달아 들어오는데, 이때는 한 번만 마지막 위치로 이동해 클릭 없이 끝납니다.
+
 ## 구조
 
 ```text
@@ -37,7 +39,7 @@ tools/verify.py           음색·다이내믹·트랜지언트·공간 지표 �
 tools/e2e.py              헤드리스 Chrome에서 실제 재생 경로 끝까지 검증
 tests/headtrack.test.mjs  머리 추적 로직 테스트 (합성 얼굴 자세)
 tools/glitch_test.py      고개 움직임·재생 조작 때 끊김·클릭 테스트 (헤드리스 Chrome)
-tools/gapless_test.py     실제 앱 페이지에서 곡 넘김(공백·클릭)과 설정 기억 테스트 (헤드리스 Chrome)
+tools/gapless_test.py     실제 앱 페이지에서 곡 넘김(공백·클릭), OS 미디어 컨트롤, 설정 기억 테스트 (헤드리스 Chrome)
 tools/hrtf/kemar_compact  MIT KEMAR 실측 HRTF (프로필 생성 시에만 사용)
 tools/hrtf/sadie/         SADIE II 실측 HRTF: KU100, 사람 피험자 003·009 (프로필 생성 시에만 사용)
 web/profiles/             생성된 프로필 (HRTF 4종 × 44.1 / 48 kHz, 32-bit float)
@@ -113,6 +115,7 @@ server.js                 의존성 없는 로컬 서버
 | 쉬는 슬롯 (`npm run test:glitch`) | 고개 고정 시 8개 중 1개, 두 방향 사이에 멈추면 2개만 계산 |
 | 재생·일시정지·탐색 클릭 (`npm run test:glitch`) | 일시정지 → 재개 → 앞으로 2초 → 뒤로 3초: 클릭 0 (-71 dB 이하). 같은 동작을 처리 없이 하면 클릭 100여 개, 최대 -31 dB |
 | 곡 넘김 (`npm run test:gapless`) | 이어지는 곡: 구멍 0, 클릭 0 (원음·Spatial). 무음으로 끝나는 곡: 0.3초 무음이 0.31초로 전달되고 다음 곡 첫 음은 10 ms 안에 원래 레벨(-0.4 dB) |
+| OS 미디어 컨트롤 (`npm run test:gapless`) | 3 → 3.5 → 4초 연속 이동이 4초로 한 번만 이동, 뒤로 2초·앞으로 이동이 요청대로 이동, 클릭 0, OS에 위치(4.0 / 8.0초) 전달 |
 | 설정 기억 (`npm run test:gapless`) | 공간감 양·원음 모드를 바꾸고 새로고침하면 그대로 복원 |
 | 고개 움직임 → 소리 지연 (`npm run test:headtrack`, 카메라 40 ms + 오디오 25 ms 가정) | 98 ms → 46 ms, 멈출 때 넘침 약 1° |
 | 머리 추적 로직 (`npm run test:headtrack`) | 방향 유지, 얼굴을 놓쳐도 유지, 정지 시 떨림 0.1° 이하 |

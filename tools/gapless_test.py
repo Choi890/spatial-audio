@@ -10,6 +10,10 @@ at the output of the engine:
   silence     tracks that end in 0.3 s of silence and start at once: the
               next track must start right after the silence, first note
               intact (not faded in), without a click
+  media       the OS media controls (headphone buttons, the Windows media
+              overlay): a scrub (three quick seekto), seekbackward and
+              seekforward must land where asked, the scrub as one jump,
+              without a click, and the OS must be told the position
   persist     amount and Spatial / original are changed, the page reloaded:
               both must come back
 
@@ -48,7 +52,16 @@ NAMES = ["01 Test - Alpha.wav", "02 Test - Beta.wav", "03 Test - Gamma.wav"]
 
 # runs in the page before the app: finds the engine output, records it, drops the files
 DRIVER = r"""<script>
-const MODE = new URLSearchParams(location.search).get('mode');
+const QS = new URLSearchParams(location.search), MODE = QS.get('mode');
+const FILES = NAMES.slice(0, Number(QS.get('n') || NAMES.length));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// what the app hands the OS media controls
+const H = {}, POS = [];
+if (navigator.mediaSession) {
+  const ms = navigator.mediaSession, sah = ms.setActionHandler.bind(ms), sps = ms.setPositionState.bind(ms);
+  ms.setActionHandler = (a, f) => { H[a] = f; return sah(a, f); };
+  ms.setPositionState = (st) => { POS.push(st ? { ...st } : null); return sps(st); };
+}
 const post = (p, b) => fetch(p, { method: 'POST', body: b });
 const connect = AudioNode.prototype.connect;
 AudioNode.prototype.connect = function (d, ...r) {
@@ -91,27 +104,46 @@ window.addEventListener('load', async () => {
     window.__out.connect(rec);
     if (MODE.endsWith('original')) $('m-original').click();
     const dt = new DataTransfer();
-    for (const [k, n] of NAMES.entries()) {
+    for (const [k, n] of FILES.entries()) {
       const b = await (await fetch(`/_t/${k}.wav`)).blob();
       dt.items.add(new File([b], n, { type: 'audio/wav' }));
     }
     window.dispatchEvent(new DragEvent('drop', { dataTransfer: dt }));
     const players = [$('audio'), $('audio2')];
+    const last = FILES[FILES.length - 1].replace(/^.* - (.*)\.wav$/, '$1');
+    const media = {};
+    if (MODE.startsWith('media')) {
+      const a = players[0];
+      while (a.currentTime < 0.8) await sleep(10);
+      let seeks = 0;
+      a.addEventListener('seeking', () => seeks++);
+      for (const t of [3, 3.5, 4]) { H.seekto({ action: 'seekto', seekTime: t }); await sleep(15); }
+      await sleep(600);
+      media.scrubSeeks = seeks;
+      media.afterScrub = a.currentTime;
+      H.seekbackward({ action: 'seekbackward', seekOffset: 2 });
+      await sleep(600);
+      media.afterBack = a.currentTime;
+      H.seekforward({ action: 'seekforward' });            // default 10 s: runs to the end
+    }
     const titles = [];
     const t0 = performance.now();
     while (performance.now() - t0 < 30000) {
       const t = document.title.split(' · ')[0];
       if (titles[titles.length - 1] !== t) titles.push(t);
-      if (t === 'Gamma' && performance.now() - t0 > 2000 && players.every((p) => p.paused)) break;
-      await new Promise((r) => setTimeout(r, 20));
+      if (t === last && performance.now() - t0 > 2000 && players.every((p) => p.paused)) break;
+      await sleep(20);
     }
+    media.positions = POS;
+    media.handlers = Object.keys(H).sort();
     await new Promise((r) => setTimeout(r, 400));
     const n = chunks[0].reduce((s, a) => s + a.length, 0);
     const out = new Float32Array(2 * n);
     let o = 0;
     for (const a of chunks[0]) { out.set(a, o); o += a.length; }
     for (const a of chunks[1]) { out.set(a, o); o += a.length; }
-    await post(`/_t/result?n=${n}&titles=${encodeURIComponent(titles.join(','))}`, out.buffer);
+    const extra = encodeURIComponent(JSON.stringify(media));
+    await post(`/_t/result?n=${n}&titles=${encodeURIComponent(titles.join(','))}&media=${extra}`, out.buffer);
     await post('/_t/done', 'ok');
   } catch (e) { await post('/_t/done', 'ERR ' + e); }
 });
@@ -123,6 +155,7 @@ class Run:
     """What one page load posts back."""
     capture: Arr = field(default_factory=lambda: np.zeros((2, 0)))
     titles: list[str] = field(default_factory=lambda: list[str]())
+    media: dict[str, Any] = field(default_factory=lambda: dict[str, Any]())
     status: str = "timeout"
 
 
@@ -146,6 +179,8 @@ def edges(n: int, rise: float, fall: float) -> Arr:
 
 
 def tracks(mode: str) -> list[Arr]:
+    if mode == "media":
+        return [tones(8 * FS) * edges(8 * FS, 0.05, 0.05)]            # one 8 s track
     if mode == "silence":
         seg, pad = 2 * FS, int(0.3 * FS)
         out: list[Arr] = []
@@ -190,6 +225,7 @@ def run_page(exe: str, mode: str, files: list[bytes]) -> Run:
                 q = dict(kv.split("=", 1) for kv in self.path.split("?")[1].split("&"))
                 run.capture = np.frombuffer(body, "<f4").reshape(2, int(q["n"])).astype(float)
                 run.titles = unquote(q["titles"]).split(",")
+                run.media = json.loads(unquote(q["media"]))
             elif self.path.startswith("/_t/done"):
                 run.status = body.decode()
                 done.set()
@@ -212,7 +248,7 @@ def run_page(exe: str, mode: str, files: list[bytes]) -> Run:
     srv = Server(("127.0.0.1", 0), H)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     prof = tempfile.mkdtemp(prefix="spatial-gapless-")
-    url = f"http://127.0.0.1:{srv.server_address[1]}/index.html?mode={mode}"
+    url = f"http://127.0.0.1:{srv.server_address[1]}/index.html?mode={mode}&n={len(files)}"
     proc = subprocess.Popen([exe, "--headless=new", "--disable-gpu", "--autoplay-policy=no-user-gesture-required",
                              f"--user-data-dir={prof}", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     done.wait(timeout=90)
@@ -242,6 +278,21 @@ def click_quanta(y: Arr) -> tuple[list[float], float]:
     return [round(float(i) * q / FS, 2) for i in np.where(r > -60)[0]], float(r.max())
 
 
+def media_ok(m: dict[str, Any]) -> bool:
+    """The OS media controls: handlers there, jumps landed, position reported."""
+    scrub, back = float(m["afterScrub"]), float(m["afterBack"])
+    pos: list[dict[str, float] | None] = m["positions"]
+    told = [p for p in pos if p is not None]
+    told_scrub = any(abs(p["position"] - 4.0) < 1e-6 and abs(p["duration"] - 8.0) < 0.01 for p in told)
+    print(f"{'':19s}  handlers {m['handlers']}")
+    print(f"{'':19s}  scrub 3 -> 3.5 -> 4 s: {m['scrubSeeks']} jump(s), at {scrub:.2f} s 0.6 s later"
+          f" (expected 1 jump, ~4.6 s); back 2 s: moved {back - scrub:+.2f} s in 0.6 s (expected ~-1.4)")
+    print(f"{'':19s}  position reported {len(told)} times, scrub target 4.0 s of 8.0 s among them: {told_scrub}")
+    return ({"seekto", "seekforward", "seekbackward"} <= set(m["handlers"])
+            and m["scrubSeeks"] == 1 and 4.4 <= scrub <= 4.8
+            and -1.6 <= back - scrub <= -1.2 and told_scrub)
+
+
 def main() -> int:
     exe = next((c for c in CHROME if os.path.exists(c)), None)
     if not exe:
@@ -249,7 +300,7 @@ def main() -> int:
         return 2
     ok = True
 
-    for mode in sys.argv[1:] or ("continuous-original", "continuous-spatial", "silence-original"):
+    for mode in sys.argv[1:] or ("continuous-original", "continuous-spatial", "silence-original", "media-spatial"):
         parts = tracks(mode.split("-")[0])
         run = run_page(exe, mode, [wav_bytes(p) for p in parts])
         if run.status != "ok":
@@ -262,13 +313,15 @@ def main() -> int:
         clicks, worst = click_quanta(y)
         runs = silent_runs(y)
         holes = [(b - a) / FS * 1000 for a, b in runs]
-        order = run.titles[-3:] == ["Alpha", "Beta", "Gamma"]
+        order = run.titles[-len(parts):] == ["Alpha", "Beta", "Gamma"][:len(parts)]
         total = sum(p.shape[1] for p in parts) / FS
-        print(f"{mode:19s}: tracks {' > '.join(run.titles[-3:])}, clicks at {clicks} s (worst {worst:.1f} dB),"
+        print(f"{mode:19s}: tracks {' > '.join(run.titles[-len(parts):])}, clicks at {clicks} s (worst {worst:.1f} dB),"
               f" silences {[round(h) for h in holes]} ms, {y.shape[1] / FS:.2f} of {total:.2f} s heard")
         good = order and not clicks
         if mode.startswith("continuous"):
             good &= not holes                                  # no hole where the music runs on
+        elif mode.startswith("media"):
+            good &= media_ok(run.media)
         else:
             # each 300 ms silence comes through, lengthened by at most 40 ms
             good &= len(holes) == 2 and all(295 <= h <= 340 for h in holes)

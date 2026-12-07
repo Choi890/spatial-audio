@@ -118,6 +118,18 @@ async function load(i, autoplay) {
   if (autoplay) play();
 }
 
+// tell the OS where playback is; it moves the scrubber on by itself from there
+function updatePosition(at) {
+  const ms = navigator.mediaSession;
+  if (!ms || !ms.setPositionState) return;
+  const d = audio.duration;
+  try {
+    if (!(d > 0 && isFinite(d))) { ms.setPositionState(); return; }
+    const pos = Math.max(0, Math.min(at ?? audio.currentTime, d));
+    ms.setPositionState({ duration: d, playbackRate: audio.playbackRate || 1, position: pos });
+  } catch { /* a stale value during a track change; the next event corrects it */ }
+}
+
 function showTrack() {
   const i = state.index, t = state.tracks[i];
   ui.title.textContent = t.title;
@@ -127,6 +139,7 @@ function showTrack() {
   ui.prev.disabled = i === 0;
   ui.next.disabled = i === state.tracks.length - 1;
   ui.dur.textContent = fmt(audio.duration);
+  updatePosition();
   renderQueue();
   if ('mediaSession' in navigator) {
     navigator.mediaSession.metadata = new MediaMetadata({ title: t.title, artist: t.artist || '', album: 'Spatial' });
@@ -239,14 +252,27 @@ async function pause() {
 }
 // jump without a click: fade out, hold the output shut while the stream is
 // spliced, open again once the new position plays cleanly
+// Requests that arrive while a jump is under way (dragging the OS media
+// scrubber, a held arrow key) only move its target: one jump, to the last.
+let seekTarget = null;
 async function seekTo(t) {
   handoverSeq++;
-  if (audio.paused) { audio.currentTime = t; return; }
-  await engine.fadeOut();
-  await engine.hold();
-  audio.currentTime = t;
+  t = Math.max(0, Math.min(t, audio.duration || 0));
+  if (audio.paused) { audio.currentTime = t; updatePosition(t); return; }
+  const busy = seekTarget !== null;
+  seekTarget = t;
+  updatePosition(t);
+  if (busy) return;
+  try {
+    await engine.fadeOut();
+    await engine.hold();
+    audio.currentTime = seekTarget;
+  } finally {
+    seekTarget = null;
+  }
   engine.open();
 }
+const seekBy = (d) => seekTo((seekTarget ?? audio.currentTime) + d);
 const toggle = () => (audio.paused ? play() : pause());
 
 ui.play.addEventListener('click', toggle);
@@ -254,10 +280,16 @@ ui.prev.addEventListener('click', () => (audio.currentTime > 3 ? seekTo(0) : loa
 ui.next.addEventListener('click', () => load(state.index + 1, true));
 // both players report here; only the one playing counts
 const on = (type, fn) => players.forEach((el) => el.addEventListener(type, (e) => { if (el === audio) fn(e); }));
-on('play', () => ui.app.classList.add('playing'));
-on('pause', () => { if (!audio.ended) ui.app.classList.remove('playing'); });
+const setPlaying = (st) => { if (navigator.mediaSession) navigator.mediaSession.playbackState = st; };
+on('play', () => { ui.app.classList.add('playing'); setPlaying('playing'); updatePosition(); });
+on('pause', () => {
+  if (!audio.ended) { ui.app.classList.remove('playing'); setPlaying('paused'); }
+  updatePosition();
+});
+on('seeked', () => { if (seekTarget === null) updatePosition(); });
+on('ratechange', () => updatePosition());
 on('ended', () => {
-  if (state.index >= state.tracks.length - 1) { ui.app.classList.remove('playing'); return; }
+  if (state.index >= state.tracks.length - 1) { ui.app.classList.remove('playing'); setPlaying('paused'); return; }
   if (handing) return;                       // nearEnd() takes care of it
   if (nextReady()) handoverNow();            // ended in silence: next one at once
   else load(state.index + 1, true);
@@ -275,7 +307,7 @@ const fmt = (s) => {
 };
 const setFill = (el) => el.style.setProperty('--p', `${((el.value - el.min) / (el.max - el.min)) * 100}%`);
 
-on('loadedmetadata', () => { ui.dur.textContent = fmt(audio.duration); });
+on('loadedmetadata', () => { ui.dur.textContent = fmt(audio.duration); updatePosition(); });
 on('timeupdate', () => {
   watchEnd();
   if (state.seeking || !audio.duration) return;
@@ -409,14 +441,23 @@ window.addEventListener('keydown', (e) => {
   else if (e.code === 'KeyB') setSpatial(!engine.spatial);
   else if (e.code === 'KeyH') toggleTracking();
   else if (e.code === 'KeyC' && tracker.running) tracker.recenter();
-  else if (e.code === 'ArrowRight' && e.target === document.body) seekTo(Math.min(audio.duration || 0, audio.currentTime + 5));
-  else if (e.code === 'ArrowLeft' && e.target === document.body) seekTo(Math.max(0, audio.currentTime - 5));
+  else if (e.code === 'ArrowRight' && e.target === document.body) seekBy(5);
+  else if (e.code === 'ArrowLeft' && e.target === document.body) seekBy(-5);
 });
 if ('mediaSession' in navigator) {
   navigator.mediaSession.setActionHandler('play', play);
   navigator.mediaSession.setActionHandler('pause', () => pause());
   navigator.mediaSession.setActionHandler('previoustrack', () => load(state.index - 1, true));
   navigator.mediaSession.setActionHandler('nexttrack', () => load(state.index + 1, true));
+  // position: the OS media overlay, Bluetooth headphones, lock screens
+  const handlers = {
+    seekto: (d) => { if (state.index >= 0 && d.seekTime != null) seekTo(d.seekTime); },
+    seekforward: (d) => { if (state.index >= 0) seekBy(d.seekOffset || 10); },
+    seekbackward: (d) => { if (state.index >= 0) seekBy(-(d.seekOffset || 10)); },
+  };
+  for (const [action, fn] of Object.entries(handlers)) {
+    try { navigator.mediaSession.setActionHandler(action, fn); } catch { /* not supported here */ }
+  }
 }
 
 // ---------------------------------------------------------------- field view
