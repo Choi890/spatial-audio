@@ -1,5 +1,7 @@
 import { SpatialEngine } from './engine.js';
 import { HeadTracker } from './headtrack.js';
+import { typing } from './keys.js';
+import { HRTF_KEY, HRTF_TEXT, HRTF_TIP, TRACK_TEXT, fmt, mode, setFill } from './labels.js';
 
 const $ = (id) => document.getElementById(id);
 // two players take turns: the one playing, and the next track preloaded in
@@ -10,7 +12,7 @@ const spare = () => (audio === players[0] ? players[1] : players[0]);
 const engine = new SpatialEngine(players);
 
 // remembered settings, restored before the engine is built
-const KEY = { hrtf: 'spatial.hrtf', amount: 'spatial.amount', mode: 'spatial.mode' };
+const KEY = { hrtf: HRTF_KEY, amount: 'spatial.amount', mode: 'spatial.mode' };
 const saved = {
   amount: Number(localStorage.getItem(KEY.amount) ?? 100),
   spatial: localStorage.getItem(KEY.mode) !== 'original',
@@ -299,13 +301,6 @@ on('error', () => {
   ui.subtitle.textContent = '이 형식은 브라우저에서 재생할 수 없습니다';
 });
 
-const fmt = (s) => {
-  if (!isFinite(s)) return '0:00';
-  s = Math.floor(s);
-  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), x = String(s % 60).padStart(2, '0');
-  return h ? `${h}:${String(m).padStart(2, '0')}:${x}` : `${m}:${x}`;
-};
-const setFill = (el) => el.style.setProperty('--p', `${((el.value - el.min) / (el.max - el.min)) * 100}%`);
 
 on('loadedmetadata', () => { ui.dur.textContent = fmt(audio.duration); updatePosition(); });
 on('timeupdate', () => {
@@ -326,11 +321,6 @@ ui.seek.addEventListener('change', () => {
 });
 
 // ---------------------------------------------------------------- ears (HRTF)
-const HRTF_TEXT = { kemar: 'KEMAR', ku100: 'KU100', h003: '청취자 A', h009: '청취자 B' };
-const HRTF_TIP = {
-  kemar: 'MIT KEMAR 더미헤드 (기본)', ku100: 'Neumann KU100 더미헤드 (SADIE II)',
-  h003: '실제 사람 귀 측정 · SADIE II 003', h009: '실제 사람 귀 측정 · SADIE II 009',
-};
 function markHrtf(id) {
   for (const b of ui.hrtf.children) {
     const on = b.dataset.id === id;
@@ -393,10 +383,6 @@ ui.amount.addEventListener('input', () => setAmount(Number(ui.amount.value)));
 ui.amount.addEventListener('change', () => localStorage.setItem(KEY.amount, ui.amount.value));
 
 // ---------------------------------------------------------------- head tracking
-const TRACK_TEXT = {
-  off: '머리 추적', loading: '준비 중…', calibrating: '정면을 바라보세요',
-  tracking: '머리 추적 중', holding: '방향 유지 중', denied: '카메라를 쓸 수 없음',
-};
 const tracker = new HeadTracker(
   (yaw) => { engine.setYaw(yaw); field.yaw = yaw; },
   (st) => {
@@ -424,11 +410,18 @@ ui.open.addEventListener('click', () => ui.file.click());
 ui.file.addEventListener('change', () => { addFiles(ui.file.files); ui.file.value = ''; });
 
 let dragDepth = 0;
-window.addEventListener('dragenter', (e) => { e.preventDefault(); dragDepth++; ui.drop.classList.add('show'); });
-window.addEventListener('dragleave', () => { if (--dragDepth <= 0) { dragDepth = 0; ui.drop.classList.remove('show'); } });
+window.addEventListener('dragenter', (e) => {
+  if (mode() !== 'music') return;
+  e.preventDefault(); dragDepth++; ui.drop.classList.add('show');
+});
+window.addEventListener('dragleave', () => {
+  if (mode() !== 'music') return;
+  if (--dragDepth <= 0) { dragDepth = 0; ui.drop.classList.remove('show'); }
+});
 window.addEventListener('dragover', (e) => e.preventDefault());
 window.addEventListener('drop', (e) => {
   e.preventDefault();
+  if (mode() !== 'music') return;
   dragDepth = 0;
   ui.drop.classList.remove('show');
   addFiles(e.dataTransfer.files);
@@ -436,15 +429,18 @@ window.addEventListener('drop', (e) => {
 
 // ---------------------------------------------------------------- keys & media keys
 window.addEventListener('keydown', (e) => {
-  if (e.target instanceof HTMLInputElement && e.target.type !== 'range') return;
+  if (mode() !== 'music' || typing(e.target)) return;
   if (e.code === 'Space') { e.preventDefault(); if (state.index >= 0) toggle(); }
   else if (e.code === 'KeyB') setSpatial(!engine.spatial);
   else if (e.code === 'KeyH') toggleTracking();
   else if (e.code === 'KeyC' && tracker.running) tracker.recenter();
-  else if (e.code === 'ArrowRight' && e.target === document.body) seekBy(5);
-  else if (e.code === 'ArrowLeft' && e.target === document.body) seekBy(-5);
+  else if (e.code === 'ArrowRight' || e.code === 'ArrowLeft') {     // wherever the focus is
+    e.preventDefault();
+    seekBy(e.code === 'ArrowRight' ? 5 : -5);
+  }
 });
-if ('mediaSession' in navigator) {
+function claimMediaSession() {
+  if (!('mediaSession' in navigator)) return;
   navigator.mediaSession.setActionHandler('play', play);
   navigator.mediaSession.setActionHandler('pause', () => pause());
   navigator.mediaSession.setActionHandler('previoustrack', () => load(state.index - 1, true));
@@ -458,7 +454,18 @@ if ('mediaSession' in navigator) {
   for (const [action, fn] of Object.entries(handlers)) {
     try { navigator.mediaSession.setActionHandler(action, fn); } catch { /* not supported here */ }
   }
+  const t = state.tracks[state.index];
+  navigator.mediaSession.metadata = t ? new MediaMetadata({ title: t.title, artist: t.artist || '', album: 'Spatial' }) : null;
+  updatePosition();
 }
+
+// the other panel took over: stop, free the CPU, give it the media keys
+window.addEventListener('spatial:mode', async (e) => {
+  if (e.detail === 'music') { claimMediaSession(); return; }
+  if (tracker.running) tracker.stop();
+  if (!audio.paused) await pause();
+  setTimeout(() => { if (audio.paused) engine.suspend(); }, 200);
+});
 
 // ---------------------------------------------------------------- field view
 // A quiet top-down view of the virtual sound field. It is decorative only and

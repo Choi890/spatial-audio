@@ -2,17 +2,21 @@
   "name": "spatial-audio-pre",
   "version": "1.0.0",
   "private": true,
-  "description": "Local spatial-audio player: a pre-built binaural space laid over any song, without altering its timbre or dynamics.",
+  "description": "Local spatial-audio player for music and film: a pre-built binaural space for songs, and a virtual 7.1.4 cinema for videos.",
   "type": "module",
   "scripts": {
     "start": "node server.js",
     "build:profile": "python tools/build_profiles.py",
+    "build:cinema": "python tools/build_cinema.py",
     "verify": "python tools/verify.py",
     "test:e2e": "python tools/e2e.py",
     "test:headtrack": "node tests/headtrack.test.mjs",
     "test:glitch": "python tools/glitch_test.py",
     "test:gapless": "python tools/gapless_test.py",
-    "test:limiter": "node tests/limiter.test.mjs"
+    "test:cinema": "python tools/cinema_test.py",
+    "test:limiter": "node tests/limiter.test.mjs",
+    "test:library": "node tests/library.test.mjs",
+    "test:sniff": "node tests/sniff.test.mjs"
   },
   "engines": {
     "node": ">=18"

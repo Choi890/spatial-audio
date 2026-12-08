@@ -22,6 +22,8 @@
 // its gain is exactly 1 unless a sample would exceed -1 dBFS, which only
 // very loud masters reach after spatial filtering; it prevents clipping.
 import { parseWavF32 } from './wav.js';
+import { SlotPool, YAW_TC } from './slots.js';
+import { MediaTransport } from './transport.js';
 
 const SUPPORTED = [44100, 48000];
 // Output buffer, s. The smallest buffer ('interactive', ~10 ms) underruns,
@@ -29,45 +31,30 @@ const SUPPORTED = [44100, 48000];
 // starting the camera): ~34 real-time convolutions leave little slack.
 // 40 ms is safe; head-tracking prediction already accounts for it.
 const LATENCY = 0.04;
-const TRANSPORT_FADE = { out: 0.025, in: 0.02 };   // s, play / pause / seek fades
 const FADE = 0.025;      // s, click-free switching
-const YAW_TC = 0.008;    // s, smoothing of head-orientation cross-fades
 const SLOTS = 8;         // orientation slots, each holding the responses of one yaw
-const IDLE_AFTER = 1.0;  // s without head movement before unused slots sleep
 const LOOKAHEAD = 0.0015;  // s, peak guard lookahead (also applied to the original)
 const CEILING = 10 ** (-1 / 20);   // peak guard ceiling, -1 dBFS
 const RELEASE = 20;      // dB/s, peak guard recovery (back to exactly 0 dB, i.e. off)
 const HANDOVER_SETTLE = 0.03;   // s a gapless start stays silent after its media clock moves
 const END_MARGIN = 0.06;  // s, a cross-fade ends this long before the media clock says the track ends
                           // (the element's last audio reaches the graph a little early)
-const SWAP_AFTER = 0.1;  // s a slot must be silent before its response is swapped
 
-export class SpatialEngine {
+export class SpatialEngine extends MediaTransport {
   /**
    * @param {HTMLMediaElement|HTMLMediaElement[]} media one element, or several
    *   that take turns (the next track is preloaded in the idle one, so tracks
    *   follow each other without a gap). setMedia() picks the one playing.
    */
   constructor(media) {
-    this.media = Array.isArray(media) ? media : [media];
-    this.audio = this.media[0];
-    this.ctx = null;
+    super(media);
     this.manifest = null;
     this.amount = 1.0;
     this.spatial = true;
     this.yaw = 0;
     this.hrtfId = null;      // measured head (HRTF) to use; null = manifest default
     this.ready = null;
-    this.pausedAt = -Infinity;  // context time the music last stopped
     this.startDelay = 0.13;  // s from play() to clean audio at a gapless track change (learnt)
-    for (const el of this.media) {
-      el.addEventListener('pause', () => { if (el === this.audio && this.ctx) this.pausedAt = this.ctx.currentTime; });
-      el.addEventListener('play', () => { if (el === this.audio) this.pausedAt = Infinity; });
-      // safety net: whatever started playback, never stay muted after a fade-out
-      el.addEventListener('playing', () => {
-        if (el === this.audio && this.out && this.out.gain.value < 1 && !this.holding) this.fadeIn();
-      });
-    }
   }
 
   /** Make `el` (one of the elements given to the constructor) the one that plays, at full level. */
@@ -91,11 +78,6 @@ export class SpatialEngine {
     let p = 0;
     for (const v of buf) p = Math.max(p, Math.abs(v));
     return p;
-  }
-
-  /** s from a media clock that moves to clean, unspliced audio (see open()). */
-  #settle() {
-    return 3 * ((this.ctx && this.ctx.baseLatency) || 0.01) + 0.03;
   }
 
   // ---- gapless track change -------------------------------------------
@@ -189,78 +171,6 @@ export class SpatialEngine {
     return this.ctx.currentTime - this.pausedAt > (this.manifest.length_s || 1.2) + 0.1;
   }
 
-  // ---- transport fades: no click when playback starts, stops or jumps ----
-  #fade(to, dur) {
-    if (!this.out) return Promise.resolve();
-    const g = this.out.gain, t = this.ctx.currentTime;
-    g.cancelScheduledValues(t);
-    g.setValueAtTime(g.value, t);
-    g.linearRampToValueAtTime(to, t + dur);        // ends exactly on `to`
-    return new Promise((r) => setTimeout(r, dur * 1000 + 15));
-  }
-
-  /** Fade the output out before the music is paused, seeks or changes track. */
-  fadeOut() {
-    if (!this.ctx || this.ctx.state !== 'running' || this.audio.paused) return Promise.resolve();
-    return this.#fade(0, TRANSPORT_FADE.out);
-  }
-
-  /**
-   * Shut the output at once; call after fadeOut() or while paused, before
-   * play() or a seek. Then open() once playback runs again.
-   */
-  hold() {
-    this.holdSeq = (this.holdSeq || 0) + 1;  // a later hold cancels an earlier open()
-    if (!this.out) return Promise.resolve();
-    if (!this.stage) {                       // no worklet: mute, open() fades back in
-      const g = this.out.gain;
-      g.cancelScheduledValues(this.ctx.currentTime);
-      g.value = 0;
-      return Promise.resolve();
-    }
-    if (!this.holding) {
-      this.holding = new Promise((resolve) => {
-        this.onHeld = resolve;
-        this.stage.port.postMessage('hold');
-      }).then(() => {
-        // the gate is shut now, so unity gain here stays silent until open()
-        const g = this.out.gain, t = this.ctx.currentTime;
-        g.cancelScheduledValues(t);
-        g.setValueAtTime(1, t);
-        this.holding = null;
-      });
-    }
-    return this.holding;
-  }
-
-  /**
-   * Open again once the music really runs. A media element does not start or
-   * jump cleanly: its audio is handed over once per output callback, and the
-   * first callbacks after play() or a seek carry fragments with hard edges
-   * (measured: up to ~2.5 callbacks). So wait for the media clock to move,
-   * then for three callbacks, then ramp in.
-   */
-  async open() {
-    const seq = this.holdSeq;
-    const from = this.audio.currentTime, start = performance.now();
-    await new Promise((r) => {
-      const poll = () => {
-        const moving = !this.audio.seeking && this.audio.currentTime > from + 0.005;
-        if (moving || this.audio.paused || performance.now() - start > 600) r(); else setTimeout(poll, 5);
-      };
-      poll();
-    });
-    if (this.audio.paused) return;          // paused meanwhile: the next play opens
-    const settle = this.#settle();
-    await new Promise((r) => setTimeout(r, settle * 1000));
-    if (seq !== this.holdSeq || this.audio.paused) return;   // jumped again meanwhile
-    if (this.stage) this.stage.port.postMessage('open');
-    else return this.fadeIn();
-  }
-
-  /** Timed fade back to unity gain, for when the music never stopped. */
-  fadeIn() { return this.#fade(1, TRANSPORT_FADE.in); }
-
   init() {
     if (!this.ready) this.ready = this.#build();
     return this.ready;
@@ -305,25 +215,29 @@ export class SpatialEngine {
     this.input.connect(split);
     this.input.connect(this.dry);
 
-    // orientation-dependent part: a fixed pool of always-connected slots,
-    // each playing the responses of one pre-rendered yaw
-    // Every convolver costs the same whether its gain is 0 or not, so a slot
-    // that is not heard is put to sleep (its input disconnected) while the
-    // head is still; all of them wake as soon as it moves.
+    // orientation-dependent part: a pool of convolver slots (see slots.js),
+    // each playing the responses of one pre-rendered yaw; inputs: L feeds
+    // nodes 0 and 2 (direct, early), R feeds nodes 1 and 3
     this.split = split;
-    this.slots = Array.from({ length: SLOTS }, () => {
-      const gain = new GainNode(ctx, { gain: 0 });
-      const gainE = new GainNode(ctx, { gain: 0 });
-      const nodes = [0, 1, 2, 3].map(() => new ConvolverNode(ctx, { disableNormalization: true }));
-      nodes[0].connect(gain); nodes[1].connect(gain);
-      nodes[2].connect(gainE); nodes[3].connect(gainE);
-      gain.connect(this.direct);
-      gainE.connect(this.space);
-      return { gain, gainE, nodes, set: -1, target: 0, silentSince: 0, readyAt: 0, awake: false };
+    this.pool = new SlotPool({
+      ctx, count: SLOTS, yaws: this.yaws,
+      make: () => {
+        const gain = new GainNode(ctx, { gain: 0 });
+        const gainE = new GainNode(ctx, { gain: 0 });
+        const nodes = [0, 1, 2, 3].map(() => new ConvolverNode(ctx, { disableNormalization: true }));
+        nodes[0].connect(gain); nodes[1].connect(gain);
+        nodes[2].connect(gainE); nodes[3].connect(gainE);
+        gain.connect(this.direct);
+        gainE.connect(this.space);
+        return { nodes, gains: [gain, gainE] };
+      },
+      wire: (slot, on) => slot.nodes.forEach((c, j) => (on ? split.connect(c, j % 2) : split.disconnect(c, j % 2))),
+      buffers: (k) => this.set.bufs[k],
+      nearLen: () => this.set.nearLen,
+      silent: () => this.#silent(),
+      yaw: () => this.yaw,
     });
-    this.movedAt = -Infinity;
-    this.lastYaw = this.yaw;
-    this.#update(this.yaw, true);
+    this.pool.update(this.yaw, true);
 
     // shared diffuse tail
     this.tailNodes = this.set.tail.map((buffer) => new ConvolverNode(ctx, { disableNormalization: true, buffer }));
@@ -349,10 +263,7 @@ export class SpatialEngine {
       this.wet.connect(this.stage, 0, 0);
       this.dry.connect(this.stage, 0, 1);
       this.stage.connect(this.out);
-      this.stage.port.onmessage = (e) => {
-        if (e.data.held && this.onHeld) this.onHeld();
-        else if (e.data.stats && this.onStats) this.onStats(e.data.stats);
-      };
+      this.attachStage(this.stage);
     } catch (err) {
       console.warn('peak guard unavailable, spatial peaks are not protected', err);
       this.stage = null;
@@ -417,7 +328,7 @@ export class SpatialEngine {
    */
   async setHrtf(id) {
     this.hrtfId = id;
-    if (!this.slots) return null;                     // applied when the engine is built
+    if (!this.pool) return null;                      // applied when the engine is built
     const entry = this.#entry(id);
     if (entry.id === this.set.id) return this.#info();
     const set = await this.#fetchSet(entry);
@@ -431,7 +342,7 @@ export class SpatialEngine {
       await wait(FADE * 6);
     }
     this.set = set;
-    for (const s of this.slots) if (s.set >= 0) this.#load(s, s.set, 0, true);
+    this.pool.reload();
     this.set.tail.forEach((b, j) => { this.tailNodes[j].buffer = b; });
     this.comp.gain.setTargetAtTime(this.#compFor(this.amount), this.ctx.currentTime, FADE);
     if (live) {
@@ -439,119 +350,6 @@ export class SpatialEngine {
       this.setSpatial(this.spatial);
     }
     return this.#info();
-  }
-
-  // index of the lower grid orientation of the pair that brackets `yaw`
-  #pair(yaw) {
-    const ys = this.yaws;
-    const y = Math.min(Math.max(yaw, ys[0]), ys[ys.length - 1]);
-    let i = 0;
-    while (i < ys.length - 2 && y > ys[i + 1]) i++;
-    return { i, t: (y - ys[i]) / (ys[i + 1] - ys[i]) };
-  }
-
-  // inputs: L feeds nodes 0 and 2, R feeds nodes 1 and 3
-  #wake(slot, now, initial) {
-    if (slot.awake) return;
-    slot.nodes.forEach((c, j) => this.split.connect(c, j % 2));
-    slot.awake = true;
-    // no input history after sleeping: heard only after a full response length
-    slot.readyAt = initial ? 0 : Math.max(slot.readyAt, now + this.set.nearLen + 0.02);
-  }
-
-  #sleep(slot) {
-    if (!slot.awake) return;
-    slot.nodes.forEach((c, j) => this.split.disconnect(c, j % 2));
-    slot.awake = false;
-  }
-
-  #load(slot, set, now, initial) {
-    slot.set = set;
-    this.set.bufs[set].forEach((b, j) => { slot.nodes[j].buffer = b; });
-    // a freshly loaded convolver has no input history; it may only be heard
-    // once a full response length of signal has passed through it
-    slot.readyAt = initial ? 0 : now + this.set.nearLen + 0.02;
-  }
-
-  // Keep the orientations around the head in the slots, then set the gains.
-  #update(yaw, initial = false) {
-    // with no signal flowing (paused / suspended) nothing can be heard, so
-    // responses may be swapped and gains set instantly
-    initial = initial || this.#silent();
-    const now = this.ctx.currentTime;
-    const n = this.yaws.length;
-    const { i, t } = this.#pair(yaw);
-    // wanted window, nearest first: i, i+1, i-1, i+2, i-2, i+3, ...
-    const want = [i, i + 1];
-    for (let d = 1; want.length < SLOTS; d++) { want.push(i - d, i + 1 + d); }
-    const wanted = want.filter((k) => k >= 0 && k < n).slice(0, SLOTS);
-    const slotOf = new Map(this.slots.filter((s) => s.set >= 0).map((s) => [s.set, s]));
-    if (Math.abs(yaw - this.lastYaw) > 0.25) { this.movedAt = now; this.lastYaw = yaw; }
-    const moving = now - this.movedAt < IDLE_AFTER;
-
-    for (const k of wanted) {
-      if (slotOf.has(k)) continue;
-      // a slot is reusable when its set is no longer wanted and it has been
-      // silent long enough (gain fully decayed), so swapping its response is inaudible
-      const free = this.slots.find((s) => !wanted.includes(s.set) && s.target === 0
-        && (initial || s.set < 0 || now - s.silentSince > SWAP_AFTER));
-      if (!free) break;
-      this.#load(free, k, now, initial);
-      slotOf.set(k, free);
-    }
-
-    // cross-fade weights for the bracketing pair; if that orientation is not
-    // loaded and warmed up yet (very fast turn), its weight goes to the nearest
-    // ready orientation, so nothing is ever heard without full signal history
-    const targets = new Map();
-    // the bracketing pair is always awake; moving, every wanted orientation too
-    for (const k of moving ? wanted : [i, i + 1].filter((_, j) => (j ? t : 1 - t) > 0)) {
-      const s = slotOf.get(k);
-      if (s) this.#wake(s, now, initial);
-    }
-    const ready = [...slotOf].filter(([, s]) => s.awake && (s.readyAt <= now || s.target > 0));
-    const give = (k, w) => {
-      if (w <= 0) return;
-      let best = null, dmin = Infinity;
-      for (const [set, s] of ready) { const d = Math.abs(set - k); if (d < dmin) { dmin = d; best = s; } }
-      if (best) targets.set(best, (targets.get(best) || 0) + w);
-    };
-    give(i, 1 - t);
-    give(i + 1, t);
-
-    // if the wanted orientations are not all loaded and warm yet, come back
-    // by ourselves: the head may already be still and send no more updates
-    clearTimeout(this.retry);
-    const settled = [[i, 1 - t], [i + 1, t]].every(([k, w]) => w <= 0 || k >= n
-      || (slotOf.has(k) && slotOf.get(k).awake && slotOf.get(k).readyAt <= now));
-
-    for (const s of this.slots) {
-      const w = targets.get(s) || 0;
-      if (Math.abs(w - s.target) < 1e-6) continue;
-      if (w === 0) s.silentSince = now;
-      s.target = w;
-      if (initial) {
-        for (const g of [s.gain.gain, s.gainE.gain]) { g.cancelScheduledValues(0); g.value = w; }
-        continue;
-      }
-      s.gain.gain.setTargetAtTime(w, now, YAW_TC);
-      s.gainE.gain.setTargetAtTime(w, now, YAW_TC);
-    }
-
-    // still head: only what is heard keeps running; a slot whose gain went to
-    // zero sleeps once that fade has fully decayed
-    let sleepy = false;
-    for (const s of this.slots) {
-      if (s.target > 0) { this.#wake(s, now, initial); continue; }
-      if (moving && wanted.includes(s.set)) continue;
-      if (initial || now - s.silentSince > SWAP_AFTER) this.#sleep(s); else sleepy = true;
-    }
-    // come back by ourselves: the head may already be still and send no more updates
-    let again = Infinity;
-    if (!settled) again = 30;
-    else if (moving) again = (this.movedAt + IDLE_AFTER - now) * 1000 + 20;
-    else if (sleepy) again = SWAP_AFTER * 1000 + 20;
-    if (again < Infinity) this.retry = setTimeout(() => this.#update(this.yaw), again);
   }
 
   // static loudness match from the manifest table (energy vs. amount)
@@ -565,11 +363,6 @@ export class SpatialEngine {
     const t = (x - k0) / (k1 - k0);
     const e = table[k0.toFixed(2)] * (1 - t) + table[k1.toFixed(2)] * t;
     return 1 / Math.sqrt(e);
-  }
-
-  async resume() {
-    await this.init();
-    if (this.ctx.state !== 'running') await this.ctx.resume();
   }
 
   setAmount(a) {
@@ -603,9 +396,12 @@ export class SpatialEngine {
     });
   }
 
+  /** The orientation slots (read by tests). */
+  get slots() { return this.pool ? this.pool.slots : undefined; }
+
   /** Head orientation in degrees, + = turned left. The stage stays fixed in the room. */
   setYaw(deg) {
     this.yaw = deg;
-    if (this.slots) this.#update(deg);
+    if (this.pool) this.pool.update(deg);
   }
 }

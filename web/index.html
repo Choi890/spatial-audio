@@ -12,10 +12,20 @@
   <div class="app">
     <header class="top">
       <span class="mark">Spatial</span>
+      <nav class="tabs" role="tablist" aria-label="모드">
+        <button type="button" role="tab" id="tab-music" aria-controls="music-panel" aria-selected="true">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 17.5V6l10-2v11.5"/><circle cx="6.5" cy="17.5" r="2.5"/><circle cx="16.5" cy="15.5" r="2.5"/></svg>
+          음악
+        </button>
+        <button type="button" role="tab" id="tab-video" aria-controls="video-panel" aria-selected="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M10 9.2v5.6l4.8-2.8z"/></svg>
+          비디오
+        </button>
+      </nav>
       <span class="meta" id="meta">헤드폰 권장</span>
     </header>
 
-    <main class="stage">
+    <main class="stage" id="music-panel" role="tabpanel" aria-labelledby="tab-music">
       <div class="field-wrap">
         <canvas id="field" aria-hidden="true"></canvas>
       </div>
@@ -73,18 +83,203 @@
       <ol class="queue" id="queue"></ol>
     </main>
 
-    <footer class="foot">
+    <main class="vstage" id="video-panel" role="tabpanel" aria-labelledby="tab-video" hidden>
+      <section class="screen" id="screen">
+        <video id="video" playsinline preload="auto"></video>
+        <div class="screen-empty" id="v-empty">
+          <svg class="film" viewBox="0 0 48 48" aria-hidden="true"><rect x="6" y="10" width="36" height="28" rx="4"/><path d="M20 18v12l10-6z"/></svg>
+          <p>영화, 드라마 폴더나 영상 파일을 이 창에 끌어다 놓으세요</p>
+          <div class="row">
+            <button class="ghost" id="v-open" type="button">파일 열기</button>
+            <button class="ghost" id="v-open-dir" type="button">폴더 열기</button>
+          </div>
+          <p class="hint">폴더 안의 영상은 순서대로 재생 목록이 되고, 자막(SRT · SMI · ASS · VTT)은 이름이나 회차로 짝지어 붙습니다</p>
+        </div>
+        <div class="osd" id="v-osd" aria-live="polite"></div>
+        <div class="screen-msg" id="v-msg" hidden>
+          <p id="v-msg-text"></p>
+          <div class="bar"><i id="v-msg-bar"></i></div>
+          <button class="ghost small" id="v-msg-cancel" type="button" hidden>취소</button>
+        </div>
+        <div class="vbar" id="v-bar">
+          <div class="seek">
+            <input type="range" id="v-seek" min="0" max="1000" value="0" step="1" aria-label="재생 위치" disabled>
+            <i class="conv" id="v-conv" hidden></i>
+            <div class="chap" id="v-chap" aria-hidden="true"></div>
+            <span class="tip" id="v-tip" hidden></span>
+          </div>
+          <div class="vrow">
+            <button class="icon" id="v-prev" type="button" aria-label="이전 영상" title="이전 영상 (PgUp)" hidden>
+              <svg viewBox="0 0 24 24"><path d="M6 5h2v14H6zM20 5v14L9 12z"/></svg>
+            </button>
+            <button class="icon" id="v-play" type="button" aria-label="재생" disabled>
+              <svg class="i-play" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
+              <svg class="i-pause" viewBox="0 0 24 24"><path d="M7 5h3.5v14H7zM13.5 5H17v14h-3.5z"/></svg>
+            </button>
+            <button class="icon" id="v-next" type="button" aria-label="다음 영상" title="다음 영상 (PgDn)" hidden>
+              <svg viewBox="0 0 24 24"><path d="M16 5h2v14h-2zM4 5v14l11-7z"/></svg>
+            </button>
+            <button class="icon" id="v-back" type="button" aria-label="10초 뒤로" disabled>
+              <svg viewBox="0 0 24 24"><path d="M12 5V2L7 6l5 4V7a6 6 0 1 1-6 6H4a8 8 0 1 0 8-8z"/></svg>
+            </button>
+            <button class="icon" id="v-fwd" type="button" aria-label="10초 앞으로" disabled>
+              <svg viewBox="0 0 24 24"><path d="M12 5V2l5 4-5 4V7a6 6 0 1 0 6 6h2a8 8 0 1 1-8-8z"/></svg>
+            </button>
+            <span class="vtime"><span id="v-cur">0:00</span> / <span id="v-dur">0:00</span></span>
+            <label class="vol" title="음량 (M: 음소거)">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9.5h3.5L12 6v12l-4.5-3.5H4z"/><path class="w" d="M15.5 9a4 4 0 0 1 0 6M17.8 6.8a7 7 0 0 1 0 10.4"/></svg>
+              <input type="range" id="v-vol" min="0" max="100" value="100" step="1" aria-label="음량">
+            </label>
+            <span class="grow"></span>
+            <select id="v-rate" class="pick rate" aria-label="재생 속도" title="재생 속도 (Shift+&lt; &gt;, Backspace: 1×)">
+              <option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="0.75">0.75×</option>
+              <option value="1" selected>1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option>
+              <option value="1.75">1.75×</option><option value="2">2×</option><option value="2.5">2.5×</option><option value="3">3×</option>
+            </select>
+            <select id="v-sub" class="pick" aria-label="자막" title="자막 (S)" disabled><option value="">자막 없음</option></select>
+            <div class="subctl">
+              <button class="icon" id="v-subbtn" type="button" aria-label="자막 설정" aria-expanded="false" aria-controls="v-subpanel" title="자막 크기 · 싱크 · 위치">
+                <svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M6.5 12.5h4M13 12.5h4.5M6.5 15.5h7.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+              </button>
+              <div class="subpanel" id="v-subpanel" role="group" aria-label="자막 설정" hidden>
+                <div class="sp-row">
+                  <span>크기</span>
+                  <button type="button" data-act="size" data-d="-0.1" aria-label="자막 작게">−</button>
+                  <output id="v-sp-size">100%</output>
+                  <button type="button" data-act="size" data-d="0.1" aria-label="자막 크게">+</button>
+                  <button type="button" data-act="size0" class="zero" title="원래대로">↺</button>
+                </div>
+                <div class="sp-row">
+                  <span>싱크</span>
+                  <button type="button" data-act="sync" data-d="-0.1" title="0.1초 빠르게 (Shift: 1초)  [">−</button>
+                  <output id="v-sp-sync">0.0초</output>
+                  <button type="button" data-act="sync" data-d="0.1" title="0.1초 늦게 (Shift: 1초)  ]">+</button>
+                  <button type="button" data-act="sync0" class="zero" title="원래대로  \">↺</button>
+                </div>
+                <div class="sp-row">
+                  <span>위치</span>
+                  <button type="button" data-act="pos" data-d="-2" title="아래로  Shift+↓">▼</button>
+                  <output id="v-sp-pos">기본</output>
+                  <button type="button" data-act="pos" data-d="2" title="위로  Shift+↑">▲</button>
+                  <button type="button" data-act="pos0" class="zero" title="원래대로">↺</button>
+                </div>
+              </div>
+            </div>
+            <select id="v-audio" class="pick" aria-label="오디오 트랙" title="오디오 트랙" hidden></select>
+            <button class="icon" id="v-pip" type="button" aria-label="화면 속 화면" title="화면 속 화면" disabled>
+              <svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="12" y="11" width="7" height="6" rx="1"/></svg>
+            </button>
+            <button class="icon" id="v-full" type="button" aria-label="전체 화면" title="전체 화면 (F)" disabled>
+              <svg viewBox="0 0 24 24"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5" fill="none" stroke="currentColor" stroke-width="2"/></svg>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <section class="vinfo">
+        <div class="titles">
+          <h1 id="v-title">영상을 불러오세요</h1>
+          <p id="v-badges" class="badges"></p>
+        </div>
+        <button class="ghost small" id="v-open2" type="button" title="다른 영상 열기 (창에 끌어다 놓아도 됩니다)">파일</button>
+        <button class="ghost small" id="v-open-dir2" type="button" title="폴더를 재생 목록으로 열기">폴더</button>
+        <button class="ghost small" id="v-tracks" type="button" hidden title="FFmpeg로 내장 자막과 다른 오디오 트랙을 꺼냅니다">트랙·자막 불러오기</button>
+      </section>
+
+      <section class="controls vcontrols" id="v-controls">
+        <div class="mode" role="group" aria-label="재생 모드">
+          <button type="button" id="v-spatial" class="on" aria-pressed="true">Spatial</button>
+          <button type="button" id="v-original" aria-pressed="false">원음</button>
+        </div>
+        <label class="amount">
+          <span>공간감</span>
+          <input type="range" id="v-room" min="0" max="150" value="100" step="1">
+          <output id="v-room-v">100</output>
+        </label>
+        <button type="button" id="v-track" class="track" aria-pressed="false" title="웹캠으로 머리 방향을 추적해 소리를 화면에 고정합니다. 영상은 기기 밖으로 나가지 않습니다.">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="7.5"/><path d="M12 2.5v3M12 18.5v3"/></svg>
+          <span id="v-track-label">머리 추적</span>
+        </button>
+      </section>
+      <div class="vopts">
+        <div class="opt">
+          <span class="ears-label" title="가운데 채널(대사)의 레벨과 2.8 kHz 명료도를 올립니다">대사 강조</span>
+          <div class="seg" id="v-dialog" role="radiogroup" aria-label="대사 강조">
+            <button type="button" role="radio" data-v="off" class="on">끔</button>
+            <button type="button" role="radio" data-v="on">보통</button>
+            <button type="button" role="radio" data-v="strong">강하게</button>
+          </div>
+        </div>
+        <div class="opt">
+          <span class="ears-label" title="폭발음처럼 큰 소리는 줄이고 작은 대사는 키웁니다">야간 모드</span>
+          <div class="seg" id="v-night" role="radiogroup" aria-label="야간 모드">
+            <button type="button" role="radio" data-v="off" class="on">끔</button>
+            <button type="button" role="radio" data-v="on">켬</button>
+          </div>
+        </div>
+        <div class="opt">
+          <span class="ears-label" title="자막이 소리보다 빠르면 +(늦게), 느리면 -(빠르게). 키보드 [ ] 0.1초, Shift+[ ] 1초, 역슬래시 원래대로">자막 싱크</span>
+          <div class="sync" role="group" aria-label="자막 싱크">
+            <button type="button" id="v-sync-minus" title="0.1초 빠르게 (Shift: 1초)  [">−</button>
+            <input type="text" id="v-sync-v" value="0.0" inputmode="decimal" aria-label="자막 지연 (초)" title="초 단위로 직접 입력 (예: 1.5, -2)">
+            <span class="unit">초</span>
+            <button type="button" id="v-sync-plus" title="0.1초 늦게 (Shift: 1초)  ]">+</button>
+            <button type="button" id="v-sync-zero" class="zero" title="원래대로" disabled>0</button>
+          </div>
+        </div>
+        <div class="opt">
+          <span class="ears-label" title="자막 글자 크기 (기억됩니다)">자막 크기</span>
+          <div class="seg" id="v-subsize" role="radiogroup" aria-label="자막 크기">
+            <button type="button" role="radio" data-v="0.8">작게</button>
+            <button type="button" role="radio" data-v="1" class="on">보통</button>
+            <button type="button" role="radio" data-v="1.25">크게</button>
+            <button type="button" role="radio" data-v="1.5">아주 크게</button>
+          </div>
+        </div>
+        <div class="opt" id="v-ears" hidden>
+          <span class="ears-label" title="사람마다 귀 모양이 달라 잘 맞는 HRTF가 다릅니다">귀 모양</span>
+          <div class="seg" id="v-hrtf" role="radiogroup" aria-label="귀 모양 (HRTF)"></div>
+        </div>
+      </div>
+      <p class="vnote" id="v-layout"></p>
+      <h2 class="vlist-head" id="v-list-head" hidden>재생 목록 <span></span></h2>
+      <ol class="queue vlist" id="v-list" hidden></ol>
+    </main>
+
+    <footer class="foot" id="music-foot">
       <span><kbd>Space</kbd> 재생</span>
       <span><kbd>B</kbd> 원음 비교</span>
       <span><kbd>←</kbd><kbd>→</kbd> 5초 이동</span>
       <span><kbd>H</kbd> 머리 추적</span>
       <span><kbd>C</kbd> 정면 재설정</span>
     </footer>
+    <footer class="foot" id="video-foot" hidden>
+      <span><kbd>Space</kbd> 재생</span>
+      <span><kbd>←</kbd><kbd>→</kbd> 5초</span>
+      <span><kbd>F</kbd> 전체 화면</span>
+      <span><kbd>B</kbd> 원음 비교</span>
+      <span><kbd>D</kbd> 대사 강조</span>
+      <span><kbd>N</kbd> 야간</span>
+      <span><kbd>S</kbd> 자막</span>
+      <span><kbd>[</kbd><kbd>]</kbd> 자막 싱크</span>
+      <span><kbd>↑</kbd><kbd>↓</kbd> 음량</span>
+      <span><kbd>Shift</kbd>+<kbd>↑</kbd><kbd>↓</kbd> 자막 위치</span>
+      <span><kbd>Ctrl</kbd>+<kbd>↑</kbd><kbd>↓</kbd> 자막 크기</span>
+      <span><kbd>&lt;</kbd><kbd>&gt;</kbd> 속도</span>
+      <span><kbd>,</kbd><kbd>.</kbd> 프레임</span>
+      <span><kbd>0</kbd>–<kbd>9</kbd> 위치</span>
+      <span><kbd>Ctrl</kbd>+<kbd>←</kbd><kbd>→</kbd> 챕터</span>
+      <span><kbd>Shift</kbd>+<kbd>S</kbd> 스크린샷</span>
+      <span><kbd>PgUp</kbd><kbd>PgDn</kbd> 이전·다음</span>
+      <span><kbd>H</kbd> 머리 추적</span>
+    </footer>
   </div>
 
-  <div class="drop" id="drop"><div>여기에 놓으면 재생합니다</div></div>
+  <div class="drop" id="drop"><div id="drop-text">여기에 놓으면 재생합니다</div></div>
+  <input type="file" id="v-file" accept="video/*,.mkv,.mk3d,.mov,.qt,.m4v,.ts,.m2ts,.mts,.tp,.trp,.m2t,.avi,.divx,.xvid,.wmv,.asf,.flv,.f4v,.webm,.mpg,.mpeg,.m2v,.vob,.evo,.vro,.ogv,.ogm,.3gp,.3g2,.rm,.rmvb,.mxf,.dv,.nut,.y4m,.ivf,.h264,.264,.h265,.265,.hevc,.av1,.obu,.srt,.vtt,.smi,.sami,.ass,.ssa" multiple hidden>
+  <input type="file" id="v-folder" webkitdirectory multiple hidden>
   <audio id="audio" preload="auto"></audio>
   <audio id="audio2" preload="auto"></audio>
-  <script type="module" src="js/app.js"></script>
+  <script type="module" src="js/main.js"></script>
 </body>
 </html>

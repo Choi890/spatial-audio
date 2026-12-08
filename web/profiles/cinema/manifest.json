@@ -1,0 +1,198 @@
+{
+  "version": 1,
+  "id": "cinema",
+  "sample_rate": 48000,
+  "yaws": [
+    -45,
+    -40,
+    -35,
+    -30,
+    -25,
+    -20,
+    -15,
+    -10,
+    -5,
+    0,
+    5,
+    10,
+    15,
+    20,
+    25,
+    30,
+    35,
+    40,
+    45
+  ],
+  "speakers": [
+    {
+      "id": "L",
+      "az": 30.0,
+      "el": 0.0,
+      "r": 2.5,
+      "mode": "near"
+    },
+    {
+      "id": "R",
+      "az": -30.0,
+      "el": 0.0,
+      "r": 2.5,
+      "mode": "near"
+    },
+    {
+      "id": "C",
+      "az": 0.0,
+      "el": 0.0,
+      "r": 2.5,
+      "mode": "near"
+    },
+    {
+      "id": "Lss",
+      "az": 90.0,
+      "el": 0.0,
+      "r": 2.2,
+      "mode": "mid"
+    },
+    {
+      "id": "Rss",
+      "az": -90.0,
+      "el": 0.0,
+      "r": 2.2,
+      "mode": "mid"
+    },
+    {
+      "id": "Lrs",
+      "az": 135.0,
+      "el": 0.0,
+      "r": 2.3,
+      "mode": "mid"
+    },
+    {
+      "id": "Rrs",
+      "az": -135.0,
+      "el": 0.0,
+      "r": 2.3,
+      "mode": "mid"
+    },
+    {
+      "id": "Ltf",
+      "az": 45.0,
+      "el": 45.0,
+      "r": 2.2,
+      "mode": "far"
+    },
+    {
+      "id": "Rtf",
+      "az": -45.0,
+      "el": 45.0,
+      "r": 2.2,
+      "mode": "far"
+    },
+    {
+      "id": "Ltr",
+      "az": 135.0,
+      "el": 45.0,
+      "r": 2.2,
+      "mode": "far"
+    },
+    {
+      "id": "Rtr",
+      "az": -135.0,
+      "el": 45.0,
+      "r": 2.2,
+      "mode": "far"
+    }
+  ],
+  "near_channels": "per yaw, per speaker (speakers order): ear L, ear R",
+  "tail_channels": "ear L, ear R (mono send of every speaker, see sends)",
+  "room": [
+    7.0,
+    5.2,
+    2.9
+  ],
+  "rt60_1k": 0.3,
+  "default_hrtf": "kemar",
+  "hrtfs": [
+    {
+      "id": "kemar",
+      "label": "KEMAR",
+      "note": "MIT KEMAR dummy head (default)",
+      "near": "cinema-kemar_near_48000.wav",
+      "tail": "cinema-kemar_tail_48000.wav",
+      "sends": [
+        0.432963,
+        0.432639,
+        0.453293,
+        0.716672,
+        0.723238,
+        0.78827,
+        0.794093,
+        0.972005,
+        0.974684,
+        1.052702,
+        1.053385
+      ]
+    },
+    {
+      "id": "ku100",
+      "label": "KU100",
+      "note": "Neumann KU100 dummy head, SADIE II",
+      "near": "cinema-ku100_near_48000.wav",
+      "tail": "cinema-ku100_tail_48000.wav",
+      "sends": [
+        0.433585,
+        0.45023,
+        0.482622,
+        0.733287,
+        0.771963,
+        0.8324,
+        0.863608,
+        1.09632,
+        1.118799,
+        1.156441,
+        1.183432
+      ]
+    },
+    {
+      "id": "h003",
+      "label": "Listener A",
+      "note": "human subject 003, SADIE II",
+      "near": "cinema-h003_near_48000.wav",
+      "tail": "cinema-h003_tail_48000.wav",
+      "sends": [
+        0.461035,
+        0.46102,
+        0.469563,
+        0.81128,
+        0.81727,
+        0.903817,
+        0.910557,
+        1.253881,
+        1.249627,
+        1.356038,
+        1.359304
+      ]
+    },
+    {
+      "id": "h009",
+      "label": "Listener B",
+      "note": "human subject 009, SADIE II",
+      "near": "cinema-h009_near_48000.wav",
+      "tail": "cinema-h009_tail_48000.wav",
+      "sends": [
+        0.452576,
+        0.452779,
+        0.477294,
+        0.770218,
+        0.777435,
+        0.867173,
+        0.874317,
+        1.263794,
+        1.265086,
+        1.300391,
+        1.310254
+      ]
+    }
+  ],
+  "near_s": 0.06,
+  "tail_s": 0.63
+}
